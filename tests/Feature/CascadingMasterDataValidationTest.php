@@ -216,6 +216,52 @@ class CascadingMasterDataValidationTest extends TestCase
         $this->assertEquals(1, FormEntryM::where('status', 'draft')->count());
     }
 
+    public function test_excel_import_clears_mismatched_cascading_city_and_keeps_valid_pair(): void
+    {
+        $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setCellValue('A1', 'ÜLKE');
+        $sheet->setCellValue('B1', 'ŞEHİR');
+        $sheet->setCellValue('A2', 'Kıbrıs');
+        $sheet->setCellValue('B2', 'Nicosia');
+        $sheet->setCellValue('A3', 'Irak');
+        $sheet->setCellValue('B3', 'Nicosia');
+
+        $tmpXlsx = tempnam(sys_get_temp_dir(), 'imp_') . '.xlsx';
+        (new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet))->save($tmpXlsx);
+
+        $uploadedFile = new \Illuminate\Http\UploadedFile(
+            $tmpXlsx,
+            'test_import.xlsx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            null,
+            true
+        );
+
+        $response = $this->actingAs($this->owner)
+            ->postJson(route('form-templates.import-excel', $this->template), [
+                'excel_file' => $uploadedFile,
+            ]);
+
+        @unlink($tmpXlsx);
+
+        $response->assertOk();
+        $response->assertJsonPath('success', true);
+        $rows = $response->json('rows');
+        $mismatches = $response->json('cascading_mismatches');
+
+        $this->assertCount(2, $rows);
+        $this->assertEquals('Kıbrıs', $rows[0]['values'][$this->countryField->id]);
+        $this->assertEquals('Nicosia', $rows[0]['values'][$this->cityField->id]);
+
+        $this->assertEquals('Irak', $rows[1]['values'][$this->countryField->id]);
+        $this->assertEquals('', $rows[1]['values'][$this->cityField->id]);
+
+        $this->assertCount(1, $mismatches);
+        $this->assertEquals(2, $mismatches[0]['rowNum']);
+        $this->assertEquals('Nicosia', $mismatches[0]['pastedVal']);
+    }
+
     private function createMinimalSqliteSchema(): void
     {
         Schema::create('roles', function (Blueprint $table) {

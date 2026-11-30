@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\FormEntryM;
 use App\Models\FormTemplateM;
 use App\Models\FormRevisionRequestM;
+use App\Models\MasterDataItemM;
 use App\Services\FormEntryS;
 use App\Services\PermissionS;
 use App\Services\ActivityLogS;
@@ -1820,7 +1821,9 @@ class FormEntryC extends Controller
 
         try {
             $partitionValue = $request->input('partition_value');
-            $partitionField = $formTemplate->partition_field_id ? $formTemplate->fields->firstWhere('id', $formTemplate->partition_field_id) : null;
+            $formTemplate->loadMissing('fields.masterDataType');
+            $fields = $formTemplate->fields;
+            $partitionField = $formTemplate->partition_field_id ? $fields->firstWhere('id', $formTemplate->partition_field_id) : null;
 
             $file = $request->file('excel_file');
             $spreadsheet = IOFactory::load($file->getPathname());
@@ -1834,10 +1837,36 @@ class FormEntryC extends Controller
             $startRow = file_exists($templatePath) ? 6 : 2;
             $highestRow = $sheet->getHighestDataRow();
 
-            $fields = $formTemplate->fields;
             $userScope = $this->getUserScope($request->user());
             $allowedNames = array_values(array_filter(array_map('trim', $userScope['allowed_user_names'] ?? [])));
             $singleAllowedUserName = (!$userScope['is_admin'] && count($allowedNames) === 1) ? $allowedNames[0] : null;
+
+            // Bağlı (cascading) master_data alanları için öğeleri tek sorguda önden yükle (N+1 önlemi)
+            $masterTypeIds = $fields->where('type', 'master_data')->pluck('master_data_type_id')->filter()->unique();
+            $parentTypeIds = $fields->where('type', 'master_data')->map(fn($f) => $f->masterDataType?->parent_id)->filter()->unique();
+            $allNeededTypeIds = $masterTypeIds->merge($parentTypeIds)->unique()->values();
+            $itemsByType = $allNeededTypeIds->isNotEmpty()
+                ? MasterDataItemM::whereIn('type_id', $allNeededTypeIds)
+                    ->get(['id', 'type_id', 'parent_id', 'name'])
+                    ->groupBy('type_id')
+                : collect();
+
+            $cascadingChildSpecs = [];
+            foreach ($fields as $cf) {
+                if ($cf->type === 'master_data' && !empty($cf->master_data_type_id) && !empty($cf->masterDataType?->parent_id)) {
+                    $parentF = $fields->first(
+                        fn($pf) => $pf->type === 'master_data' && (int) $pf->master_data_type_id === (int) $cf->masterDataType->parent_id
+                    );
+                    if ($parentF) {
+                        $cascadingChildSpecs[] = [
+                            'field' => $cf,
+                            'parentField' => $parentF,
+                            'parentTypeId' => (int) $cf->masterDataType->parent_id,
+                            'childTypeId' => (int) $cf->master_data_type_id,
+                        ];
+                    }
+                }
+            }
 
             // İlk sütun Sıra No mu yoksa doğrudan ilk form alanı mı kontrol et (Geriye dönük uyumluluk)
             $firstFieldLabel = $fields->first() ? mb_strtolower(trim((string) $fields->first()->label), 'UTF-8') : '';
@@ -1847,7 +1876,25 @@ class FormEntryC extends Controller
             $startColIndex = $hasRowNumberCol ? 2 : 1;
 
             $rowsData = [];
+            $cascadingMismatches = [];
             $autoReplacedSalesCount = 0;
+
+            $matchMasterItemName = function ($collection, string $rawVal): ?\App\Models\MasterDataItemM {
+                $trimmed = trim($rawVal);
+                if ($trimmed === '') {
+                    return null;
+                }
+                $lower = mb_strtolower($trimmed, 'UTF-8');
+                $dotVariant = str_contains($trimmed, ',') ? mb_strtolower(str_replace(',', '.', $trimmed), 'UTF-8') : null;
+                $commaVariant = str_contains($trimmed, '.') ? mb_strtolower(str_replace('.', ',', $trimmed), 'UTF-8') : null;
+
+                return $collection->first(function ($item) use ($lower, $dotVariant, $commaVariant) {
+                    $itemLower = mb_strtolower(trim((string) $item->name), 'UTF-8');
+                    return $itemLower === $lower
+                        || ($dotVariant !== null && $itemLower === $dotVariant)
+                        || ($commaVariant !== null && $itemLower === $commaVariant);
+                });
+            };
 
             for ($row = $startRow; $row <= $highestRow; $row++) {
                 // Eğer A sütununda 'TOPLAM:' veya 'Form Adı:' yazıyorsa okumayı bitir (metadata bölümü)
@@ -1940,6 +1987,64 @@ class FormEntryC extends Controller
 
                 // Eğer satır tamamen boşsa ekleme
                 if (!$isEmptyRow) {
+                    // Bağlı (cascading) master_data alanlarını üst değerle (örn. ÜLKE -> ŞEHİR) eşleştir; eşleşmiyorsa boş bırak
+                    foreach ($cascadingChildSpecs as $spec) {
+                        $cf = $spec['field'];
+                        $pf = $spec['parentField'];
+                        $rawChild = trim((string) ($rowData[$cf->id] ?? ''));
+                        if ($rawChild === '') {
+                            continue;
+                        }
+
+                        $rawParent = trim((string) ($rowData[$pf->id] ?? ''));
+                        if ($rawParent === '' && $partitionField && (int) $pf->id === (int) $partitionField->id && !empty($partitionValue)) {
+                            $rawParent = trim((string) $partitionValue);
+                        }
+
+                        if ($rawParent === '') {
+                            $rowData[$cf->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $cf->id,
+                                'fieldLabel' => $cf->label ?: 'Master Data',
+                                'pastedVal' => $rawChild,
+                                'type' => 'master_data',
+                                'reason' => "Önce [{$pf->label}] seçilmeli",
+                            ];
+                            continue;
+                        }
+
+                        $parentItem = $matchMasterItemName($itemsByType->get($spec['parentTypeId'], collect()), $rawParent);
+                        if (!$parentItem) {
+                            $rowData[$cf->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $cf->id,
+                                'fieldLabel' => $cf->label ?: 'Master Data',
+                                'pastedVal' => $rawChild,
+                                'type' => 'master_data',
+                                'reason' => "[{$pf->label}] değeri ({$rawParent}) eşleşmedi",
+                            ];
+                            continue;
+                        }
+
+                        $childPool = $itemsByType->get($spec['childTypeId'], collect())->where('parent_id', $parentItem->id);
+                        $matchedChild = $matchMasterItemName($childPool, $rawChild);
+                        if ($matchedChild) {
+                            $rowData[$cf->id] = $matchedChild->name;
+                        } else {
+                            $rowData[$cf->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $cf->id,
+                                'fieldLabel' => $cf->label ?: 'Master Data',
+                                'pastedVal' => $rawChild,
+                                'type' => 'master_data',
+                                'reason' => "[{$parentItem->name}] ile eşleşmiyor",
+                            ];
+                        }
+                    }
+
                     if ($rowReplacedSales) {
                         $autoReplacedSalesCount++;
                     }
@@ -1953,6 +2058,7 @@ class FormEntryC extends Controller
             return response()->json([
                 'success' => true,
                 'rows' => $rowsData,
+                'cascading_mismatches' => $cascadingMismatches,
                 'auto_replaced_sales_count' => $autoReplacedSalesCount,
                 'auto_replaced_sales_name' => $singleAllowedUserName,
             ]);

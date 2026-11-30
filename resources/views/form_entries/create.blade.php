@@ -920,7 +920,7 @@
                                                         </button>
                                                     </div>
                                                 @elseif ($fType === 'master_data')
-                                                    <div class="relative w-full" :title="getMasterDataParentMismatch(row, fields[{{ $colIndex }}])?.message || getCellDisabledReason(fields[{{ $colIndex }}], row)">
+                                                    <div class="relative w-full" :title="getMasterDataParentMismatch(row, fields[{{ $colIndex }}])?.message || getClearedMismatch(row, '{{ $fId }}') || getCellDisabledReason(fields[{{ $colIndex }}], row)">
                                                         <button type="button"
                                                             :id="'cell_' + rIndex + '_{{ $fId }}'"
                                                             :data-field-id="'{{ $fId }}'"
@@ -933,14 +933,15 @@
                                                             @paste.stop="handlePaste($event, rIndex, {{ $colIndex }})"
                                                             @keydown.delete.prevent="if (!isFieldDisabled(fields[{{ $colIndex }}], row)) clearSelect(row, '{{ $fId }}', fields[{{ $colIndex }}])"
                                                             @keydown.backspace.prevent="if (!isFieldDisabled(fields[{{ $colIndex }}], row)) clearSelect(row, '{{ $fId }}', fields[{{ $colIndex }}])"
-                                                            :title="getMasterDataParentMismatch(row, fields[{{ $colIndex }}])?.message || getCellDisabledReason(fields[{{ $colIndex }}], row)"
+                                                            :title="getMasterDataParentMismatch(row, fields[{{ $colIndex }}])?.message || getClearedMismatch(row, '{{ $fId }}') || getCellDisabledReason(fields[{{ $colIndex }}], row)"
                                                             class="w-full text-left rounded-md shadow-sm text-sm transition-colors pr-7 pl-3 py-1.5 flex items-center justify-between border select-none focus:outline-none focus:ring-2 focus:ring-indigo-500"
                                                             :class="{ 
                                                                 'bg-slate-100 text-slate-400 border-dashed cursor-cell select-none opacity-80': isFieldDisabled(fields[{{ $colIndex }}], row),
                                                                 'bg-rose-50 border-rose-500 text-rose-700 font-bold ring-1 ring-rose-400 cursor-pointer': !isFieldDisabled(fields[{{ $colIndex }}], row) && getMasterDataParentMismatch(row, fields[{{ $colIndex }}]),
+                                                                'bg-rose-50/70 border-rose-400 text-rose-700 ring-1 ring-rose-300 cursor-pointer': !isFieldDisabled(fields[{{ $colIndex }}], row) && !getMasterDataParentMismatch(row, fields[{{ $colIndex }}]) && !row.values['{{ $fId }}'] && getClearedMismatch(row, '{{ $fId }}') && !isMasterDataDisabled(row, fields[{{ $colIndex }}]),
                                                                 'bg-gray-100 text-gray-400 border-gray-200 cursor-cell': !isFieldDisabled(fields[{{ $colIndex }}], row) && !getMasterDataParentMismatch(row, fields[{{ $colIndex }}]) && isMasterDataDisabled(row, fields[{{ $colIndex }}]),
                                                                 'bg-indigo-50 border-indigo-300 text-indigo-700 font-bold cursor-pointer': !isFieldDisabled(fields[{{ $colIndex }}], row) && !getMasterDataParentMismatch(row, fields[{{ $colIndex }}]) && !isMasterDataDisabled(row, fields[{{ $colIndex }}]) && row.values['{{ $fId }}'], 
-                                                                'bg-white border-gray-300 text-gray-700 hover:border-indigo-400 cursor-pointer': !isFieldDisabled(fields[{{ $colIndex }}], row) && !getMasterDataParentMismatch(row, fields[{{ $colIndex }}]) && !isMasterDataDisabled(row, fields[{{ $colIndex }}]) && !row.values['{{ $fId }}'], 
+                                                                'bg-white border-gray-300 text-gray-700 hover:border-indigo-400 cursor-pointer': !isFieldDisabled(fields[{{ $colIndex }}], row) && !getMasterDataParentMismatch(row, fields[{{ $colIndex }}]) && !getClearedMismatch(row, '{{ $fId }}') && !isMasterDataDisabled(row, fields[{{ $colIndex }}]) && !row.values['{{ $fId }}'], 
                                                                 'border-l-4 border-l-red-500': isFieldRequired(fields[{{ $colIndex }}], row) && !{{ $fRequired ? 'true' : 'false' }} && !isFieldDisabled(fields[{{ $colIndex }}], row) 
                                                             }">
                                                             <span class="truncate block flex-1" x-text="row.values['{{ $fId }}'] || (isFieldDisabled(fields[{{ $colIndex }}], row) ? '-' : getMasterDataPlaceholder(row, fields[{{ $colIndex }}]))"></span>
@@ -2508,7 +2509,11 @@
                                 let hasMatch = opts.some(o => o.name === cellVal || String(o.id) === String(cellVal));
                                 if (!hasMatch) return true; // UI'da 'Kullanıcı Seçiniz...' görünen geçersiz/artık değer
                             }
-                        } else if (targetField && (targetField.type === 'select' || targetField.type === 'master_data')) {
+                        } else if (targetField && targetField.type === 'master_data') {
+                            if (this.getMasterDataParentMismatch(row, targetField)) {
+                                return true;
+                            }
+                        } else if (targetField && targetField.type === 'select') {
                             if (targetField.options && Array.isArray(targetField.options) && targetField.options.length > 0) {
                                 let hasMatch = targetField.options.some(o => String(o) === String(cellVal) || (typeof o === 'object' && (o.value === cellVal || o.label === cellVal)));
                                 if (!hasMatch) return true;
@@ -2517,9 +2522,14 @@
                         return false;
                     };
 
-                    // Sadece aralıktaki ardışık boş veya geçersiz hücreleri bul
+                    const isCascadingChild = !!(targetField && targetField.type === 'master_data' && targetField.master_data_type_id && this.masterDataTree?.[targetField.master_data_type_id]?.parent_id);
+
+                    // Sadece aralıktaki ardışık boş veya geçersiz hücreleri bul (bağlı alt alanda üst değer uyuşmuyorsa dur)
                     let emptyEndIdx = -1;
                     for (let i = startIdx + 1; i < this.rows.length; i++) {
+                        if (isCascadingChild && !this.matchCascadingMasterDataValue(targetField, this.rows[i], valToCopy).matched) {
+                            break;
+                        }
                         if (isCellEmptyOrInvalid(this.rows[i])) {
                             emptyEndIdx = i;
                         } else {
@@ -2620,24 +2630,53 @@
                     this.saveHistory();
 
                     const targetField = this.fields.find(f => f.id == fieldId);
+                    const isCascadingChild = !!(targetField && targetField.type === 'master_data' && targetField.master_data_type_id && this.masterDataTree?.[targetField.master_data_type_id]?.parent_id);
+
+                    const applyFillValueToRow = (rowObj) => {
+                        if (!rowObj || !rowObj.values) return 'skipped';
+                        if (targetField && this.isFieldDisabled(targetField, rowObj)) {
+                            return 'skipped';
+                        }
+
+                        if (isCascadingChild && String(valToCopy || '').trim() !== '') {
+                            const check = this.matchCascadingMasterDataValue(targetField, rowObj, valToCopy);
+                            if (!check.matched) {
+                                // Üst alanla uyuşmayan hedef satıra değeri YAZMA; varsa uyuşmazlığı da temizle
+                                if (this.getMasterDataParentMismatch(rowObj, targetField)) {
+                                    rowObj.values[fieldId] = '';
+                                }
+                                this.setClearedMismatch(rowObj, fieldId, `"${valToCopy}" değeri (${check.reason || 'üst değerle eşleşmiyor'}) girilmedi, boş bırakıldı.`);
+                                return 'mismatch';
+                            }
+                            rowObj.values[fieldId] = check.matched;
+                            this.clearClearedMismatch(rowObj, fieldId);
+                            this.handleMasterDataChange(rowObj, fieldId);
+                            return 'filled';
+                        }
+
+                        rowObj.values[fieldId] = valToCopy;
+                        this.clearClearedMismatch(rowObj, fieldId);
+                        this.handleMasterDataChange(rowObj, fieldId);
+                        return 'filled';
+                    };
 
                     // Küçük veri setleri (<= 25 satır) için doğrudan hızlı işlem
                     if (totalToFill <= 25) {
                         let filledCount = 0;
+                        let skippedMismatchCount = 0;
                         for (let i = startIdx; i <= endIdx; i++) {
-                            if (this.rows[i]) {
-                                if (targetField && this.isFieldDisabled(targetField, this.rows[i])) {
-                                    continue;
-                                }
-                                this.rows[i].values[fieldId] = valToCopy;
-                                this.handleMasterDataChange(this.rows[i], fieldId);
-                                filledCount++;
-                            }
+                            const res = applyFillValueToRow(this.rows[i]);
+                            if (res === 'filled') filledCount++;
+                            else if (res === 'mismatch') skippedMismatchCount++;
                         }
                         this.calculateTotals();
                         this.isFillingColumn = false;
                         this.showFillConfirmModal = false;
-                        this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra başarıyla dolduruldu.`);
+                        if (skippedMismatchCount > 0) {
+                            this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra dolduruldu (${skippedMismatchCount} satır üst alanla eşleşmediği için boş bırakıldı).`, 6500, 'warning');
+                        } else {
+                            this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra başarıyla dolduruldu.`);
+                        }
                         return;
                     }
 
@@ -2645,18 +2684,14 @@
                     const CHUNK_SIZE = 40;
                     let currentIdx = startIdx;
                     let filledCount = 0;
+                    let skippedMismatchCount = 0;
 
                     const processFillChunk = () => {
                         let nextBatchEnd = Math.min(currentIdx + CHUNK_SIZE, endIdx + 1);
                         for (let i = currentIdx; i < nextBatchEnd; i++) {
-                            if (this.rows[i]) {
-                                if (targetField && this.isFieldDisabled(targetField, this.rows[i])) {
-                                    continue;
-                                }
-                                this.rows[i].values[fieldId] = valToCopy;
-                                this.handleMasterDataChange(this.rows[i], fieldId);
-                                filledCount++;
-                            }
+                            const res = applyFillValueToRow(this.rows[i]);
+                            if (res === 'filled') filledCount++;
+                            else if (res === 'mismatch') skippedMismatchCount++;
                         }
                         currentIdx = nextBatchEnd;
                         let completedCount = currentIdx - startIdx;
@@ -2673,7 +2708,11 @@
                             setTimeout(() => {
                                 this.isFillingColumn = false;
                                 this.showFillConfirmModal = false;
-                                this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra başarıyla dolduruldu.`);
+                                if (skippedMismatchCount > 0) {
+                                    this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra dolduruldu (${skippedMismatchCount} satır üst alanla eşleşmediği için boş bırakıldı).`, 6500, 'warning');
+                                } else {
+                                    this.showToast(`✓ "${valToCopy || '(Boş)'}" değeri ${filledCount} satıra başarıyla dolduruldu.`);
+                                }
                             }, 350);
                         }
                     };
@@ -3812,6 +3851,25 @@
                     };
                 },
 
+                setClearedMismatch(rowOrIndex, fieldId, reason) {
+                    const row = this.getRow(rowOrIndex);
+                    if (!row || !fieldId) return;
+                    if (!row._clearedMismatches) row._clearedMismatches = {};
+                    row._clearedMismatches[String(fieldId)] = reason || 'Üst değerle eşleşmediği için boş bırakıldı.';
+                },
+
+                clearClearedMismatch(rowOrIndex, fieldId) {
+                    const row = this.getRow(rowOrIndex);
+                    if (!row || !row._clearedMismatches || !fieldId) return;
+                    delete row._clearedMismatches[String(fieldId)];
+                },
+
+                getClearedMismatch(rowOrIndex, fieldId) {
+                    const row = this.getRow(rowOrIndex);
+                    if (!row || !row._clearedMismatches || !fieldId) return null;
+                    return row._clearedMismatches[String(fieldId)] || null;
+                },
+
                 getUserListOptions(rowOrIndex, field) {
                     if (!this.cachedUserLists) this.cachedUserLists = {};
                     if (this.cachedUserLists[field.id]) return this.cachedUserLists[field.id];
@@ -3926,6 +3984,7 @@
                     if (!row || !row.values) return;
 
                     row.values[fieldId] = '';
+                    this.clearClearedMismatch(row, fieldId);
                     this.hasUnsavedChanges = true;
 
                     if (field && field.type === 'master_data') {
@@ -4054,6 +4113,7 @@
                     const val = typeof opt === 'object' && opt !== null ? (opt.name ?? opt.value ?? '') : String(opt);
 
                     row.values[field.id] = val;
+                    this.clearClearedMismatch(row, field.id);
                     this.hasUnsavedChanges = true;
 
                     if (field.type === 'master_data') {
@@ -4818,14 +4878,17 @@
                                         const check = this.matchCascadingMasterDataValue(cf, currentRow, childTrimmed);
                                         if (check.matched) {
                                             currentRow.values[cf.id] = check.matched;
+                                            this.clearClearedMismatch(currentRow, cf.id);
                                         } else {
                                             currentRow.values[cf.id] = '';
+                                            const mismatchReason = check.reason || 'Üst değerle eşleşmiyor';
+                                            this.setClearedMismatch(currentRow, cf.id, `"${childTrimmed}" (${mismatchReason}) — boş bırakıldı.`);
                                             unmatchedDropdowns.push({
                                                 rowNum: currentRowIndex + 1,
                                                 fieldLabel: cf.label || 'Master Data',
                                                 pastedVal: childTrimmed,
                                                 type: 'master_data',
-                                                reason: check.reason || 'Üst değerle eşleşmiyor'
+                                                reason: mismatchReason
                                             });
                                         }
                                     });
@@ -5049,7 +5112,15 @@
                                             // Otomatik kullanıcı alanlarını ve eksik ID'leri güvenceye al
                                             const autoUserFields = this.fields.filter(f => f.type === 'auto_user');
                                             let partitionMismatches = [];
-                                            let unmatchedDropdowns = [];
+                                            let unmatchedDropdowns = Array.isArray(data.cascading_mismatches) ? [...data.cascading_mismatches] : [];
+
+                                            unmatchedDropdowns.forEach(m => {
+                                                const targetRow = data.rows && m.rowNum ? data.rows[m.rowNum - 1] : null;
+                                                if (targetRow && m.fieldId) {
+                                                    if (!targetRow._clearedMismatches) targetRow._clearedMismatches = {};
+                                                    targetRow._clearedMismatches[String(m.fieldId)] = `"${m.pastedVal}" (${m.reason || 'üst değerle eşleşmiyor'}) — boş bırakıldı.`;
+                                                }
+                                            });
 
                                             data.rows.forEach((r, rIdx) => {
                                                 if (!r.id) r.id = Date.now() + Math.random().toString(36).substr(2, 9);
@@ -5184,14 +5255,17 @@
                                                         const check = this.matchCascadingMasterDataValue(f, r, val);
                                                         if (check.matched) {
                                                             r.values[f.id] = check.matched;
+                                                            this.clearClearedMismatch(r, f.id);
                                                         } else {
                                                             r.values[f.id] = '';
+                                                            const mismatchReason = check.reason || 'Üst değerle eşleşmiyor';
+                                                            this.setClearedMismatch(r, f.id, `"${val}" (${mismatchReason}) — boş bırakıldı.`);
                                                             unmatchedDropdowns.push({
                                                                 rowNum: rIdx + 1,
                                                                 fieldLabel: f.label || 'Master Data',
                                                                 pastedVal: val,
                                                                 type: 'master_data',
-                                                                reason: check.reason || 'Üst değerle eşleşmiyor'
+                                                                reason: mismatchReason
                                                             });
                                                         }
                                                     }
