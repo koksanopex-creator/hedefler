@@ -11,6 +11,7 @@ class SettingsC extends Controller
     public function index()
     {
         $formRevisionEnabled = \App\Services\SettingS::get('form_revision_enabled', true);
+        $folderViewEnabled = \App\Services\SettingS::get('folder_view_enabled', false);
         $customLogoExists = Storage::disk('public')->exists('logo.png');
         $activityLogsCount = \App\Models\ActivityLogM::count();
         $notificationLogsCount = \App\Models\NotificationLogM::count();
@@ -18,6 +19,7 @@ class SettingsC extends Controller
 
         return view('settings.index', compact(
             'formRevisionEnabled',
+            'folderViewEnabled',
             'customLogoExists',
             'activityLogsCount',
             'notificationLogsCount',
@@ -28,9 +30,16 @@ class SettingsC extends Controller
     public function updateGeneral(Request $request, ActivityLogS $activityLogService)
     {
         $enabled = $request->has('form_revision_enabled');
-        \App\Services\SettingS::set('form_revision_enabled', $enabled);
+        $folderViewEnabled = $request->has('folder_view_enabled');
 
-        $activityLogService->log('settings.general', 'Sistem genel ayarları güncellendi: Form revizyon talepleri ' . ($enabled ? 'Açık' : 'Kapalı'));
+        \App\Services\SettingS::set('form_revision_enabled', $enabled);
+        \App\Services\SettingS::set('folder_view_enabled', $folderViewEnabled);
+
+        $activityLogService->log(
+            'settings.general',
+            'Sistem genel ayarları güncellendi: Form revizyon talepleri ' . ($enabled ? 'Açık' : 'Kapalı')
+            . ', Yıla endeksli klasör görünümü ' . ($folderViewEnabled ? 'Açık' : 'Kapalı')
+        );
 
         return redirect()->back()->with('success', 'Genel sistem ayarları başarıyla güncellendi.');
     }

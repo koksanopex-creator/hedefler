@@ -748,6 +748,7 @@ class ReportEngineS
     {
         $query = FormEntryM::query()
             ->where('form_template_id', $templateId)
+            ->where('is_master_merge', false)
             ->with(['user.group', 'rows.values', 'revisionRequests']);
 
         if ($currentUser) {

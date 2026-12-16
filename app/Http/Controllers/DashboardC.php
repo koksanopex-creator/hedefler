@@ -172,22 +172,24 @@ class DashboardC extends Controller
     private function getBaseFormEntryQuery($user, $can)
     {
         if ($can('form_entries.view_all')) {
-            return FormEntryM::query();
+            return FormEntryM::where('form_entries.is_master_merge', false);
         }
 
         if ($can('form_entries.view_group') || $can('form_entries.approve_group')) {
             $managedGroupIds = $user->managedGroups->pluck('id')->toArray();
             $groupIds = array_unique(array_filter(array_merge([$user->group_id], $managedGroupIds)));
 
-            return FormEntryM::where(function ($q) use ($user, $groupIds) {
-                $q->where('user_id', $user->id);
-                if (!empty($groupIds)) {
-                    $q->orWhereHas('user', fn($sub) => $sub->whereIn('group_id', $groupIds));
-                }
-            });
+            return FormEntryM::where('form_entries.is_master_merge', false)
+                ->where(function ($q) use ($user, $groupIds) {
+                    $q->where('user_id', $user->id);
+                    if (!empty($groupIds)) {
+                        $q->orWhereHas('user', fn($sub) => $sub->whereIn('group_id', $groupIds));
+                    }
+                });
         }
 
-        return FormEntryM::where('user_id', $user->id);
+        return FormEntryM::where('form_entries.is_master_merge', false)
+            ->where('user_id', $user->id);
     }
 
     private function getSummaryCards($user, $can, array $filters): array
@@ -552,7 +554,8 @@ class DashboardC extends Controller
     private function getGroupChartData(array $filters = []): array
     {
         $query = FormEntryM::join('users', 'form_entries.user_id', '=', 'users.id')
-            ->join('groups', 'users.group_id', '=', 'groups.id');
+            ->join('groups', 'users.group_id', '=', 'groups.id')
+            ->where('form_entries.is_master_merge', false);
         $this->applyDateFilters($query, $filters, 'form_entries.entry_date');
 
         $results = $query
@@ -572,6 +575,7 @@ class DashboardC extends Controller
         $eligibleUserIds = UserM::eligibleForKpi()->pluck('id');
 
         $query = FormEntryM::join('users', 'form_entries.user_id', '=', 'users.id')
+            ->where('form_entries.is_master_merge', false)
             ->whereIn('form_entries.user_id', $eligibleUserIds);
         $this->applyDateFilters($query, $filters, 'form_entries.entry_date');
 
@@ -592,6 +596,7 @@ class DashboardC extends Controller
     private function getPendingApprovals($user, $can): \Illuminate\Database\Eloquent\Collection
     {
         $query = FormEntryM::with(['user', 'template'])
+            ->where('is_master_merge', false)
             ->where('status', 'submitted');
 
         if (!$can('form_entries.view_all')) {
@@ -631,7 +636,8 @@ class DashboardC extends Controller
 
     private function getMyStats($user, array $filters = []): array
     {
-        $base = FormEntryM::where('user_id', $user->id);
+        $base = FormEntryM::where('is_master_merge', false)
+            ->where('user_id', $user->id);
         $this->applyDateFilters($base, $filters, 'entry_date');
 
         $total           = (clone $base)->count();

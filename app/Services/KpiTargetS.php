@@ -360,6 +360,7 @@ class KpiTargetS
             // 2. Form şablonuna ait onaylanmış form kayıtlarını al
             $entriesQuery = FormEntryM::with(['rows.values'])
                 ->where('form_template_id', $target->form_template_id)
+                ->where('is_master_merge', false)
                 ->whereIn('user_id', $userIds)
                 ->where('status', 'approved')
                 ->whereYear('entry_date', $target->target_year);
@@ -490,7 +491,7 @@ class KpiTargetS
      */
     public function recalculateForEntry(FormEntryM $entry): void
     {
-        if ($entry->status !== 'approved') {
+        if ($entry->status !== 'approved' || $entry->is_master_merge) {
             return;
         }
 
@@ -990,6 +991,7 @@ class KpiTargetS
         // 2. Girilen Form Verilerinden Ülke (Master Data) & İşyeri Kırılımını Bağla
         $entriesQuery = FormEntryM::with(['template.fields.masterDataType', 'rows.values'])
             ->whereYear('entry_date', $year)
+            ->where('is_master_merge', false)
             ->where('status', '!=', 'rejected')
             ->where(function ($q) {
                 $q->where('is_consolidated', false)->orWhereDoesntHave('children');

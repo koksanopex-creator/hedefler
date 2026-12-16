@@ -118,16 +118,22 @@
     }
 </style>
 @php
+    $hasBulkSelect = (!empty($canDelete) && $canDelete) || (!empty($canArchive) && $canArchive);
     $groupByUsers = !empty($canSeeMultipleUsers) && $entries->count() > 0;
     $entryGroups = $entries->count() > 0
         ? ($groupByUsers ? $entries->groupBy('user_id') : collect([0 => $entries]))
         : collect();
     $allUserGroupIds = $groupByUsers ? $entryGroups->keys()->values()->map(fn($id) => (int) $id)->all() : [];
-    $groupColspan = (!empty($canDelete) && $canDelete ? 1 : 0) + ((isset($canViewApprover) && $canViewApprover) ? 6 : 5);
+    $groupColspan = ($hasBulkSelect ? 1 : 0) + ((isset($canViewApprover) && $canViewApprover) ? 6 : 5);
 @endphp
 <x-app-layout>
     <div x-data="{ 
         openConsolidateModal: false, 
+        openArchiveModal: false,
+        archiveTargetIds: [],
+        archiveTargetYear: {{ (int) ($selectedYear ?? now()->year) }},
+        isArchiving: false,
+        isUnarchiving: false,
         selectedEntries: [], 
         selectedDeleteIds: [], 
         openBulkDeleteModal: false, 
@@ -135,6 +141,11 @@
         expandedConsolidatedIds: [],
         collapsedUserIds: @js($allUserGroupIds),
         allUserGroupIds: @js($allUserGroupIds),
+        openArchiveFor(ids, defaultYear) {
+            this.archiveTargetIds = Array.isArray(ids) ? [...ids] : [ids];
+            this.archiveTargetYear = parseInt(defaultYear) || {{ (int) now()->year }};
+            this.openArchiveModal = true;
+        },
         toggleExpanded(id) {
             if (this.expandedConsolidatedIds.includes(id)) {
                 this.expandedConsolidatedIds = this.expandedConsolidatedIds.filter(x => x !== id);
@@ -229,6 +240,119 @@
                                     clip-rule="evenodd"></path>
                             </svg>
                             {{ session('success') }}
+                        </div>
+                    @endif
+
+                    @if(session('error'))
+                        <div class="p-4 mx-6 mt-6 mb-2 text-sm text-rose-800 bg-rose-50 border border-rose-200 rounded-xl flex items-center"
+                            role="alert">
+                            <svg class="w-5 h-5 mr-2 text-rose-500 shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                                <path fill-rule="evenodd"
+                                    d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z"
+                                    clip-rule="evenodd"></path>
+                            </svg>
+                            {{ session('error') }}
+                        </div>
+                    @endif
+
+                    @if($errors->any())
+                        <div class="p-4 mx-6 mt-6 mb-2 text-sm text-rose-800 bg-rose-50 border border-rose-200 rounded-xl space-y-1">
+                            @foreach($errors->all() as $err)
+                                <div>• {{ $err }}</div>
+                            @endforeach
+                        </div>
+                    @endif
+
+                    @if(!empty($isFolderMode) && $isFolderMode)
+                        @php
+                            $activeYearTree = $folderTree[$selectedYear] ?? null;
+                            $yearFolders = $activeYearTree['folders'] ?? [];
+                        @endphp
+                        <!-- Yıla Endeksli Klasör Gezgini -->
+                        <div class="p-5 sm:p-6 border-b border-indigo-100 bg-gradient-to-br from-slate-50 via-indigo-50/30 to-white space-y-4">
+                            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div class="flex items-center gap-2.5 flex-wrap">
+                                    <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-extrabold shadow-xs">
+                                        📁 Hedef Yılı Klasörleri
+                                    </span>
+                                    @foreach($folderTree as $yr => $yrInfo)
+                                        <a href="{{ route('form-entries.index', ['year' => $yr, 'folder' => $selectedFolder ?? 'all']) }}"
+                                            class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-extrabold transition-all border {{ (int) $selectedYear === (int) $yr ? 'bg-indigo-700 text-white border-indigo-700 shadow-md ring-2 ring-indigo-300/60' : 'bg-white text-slate-700 hover:bg-indigo-50 border-slate-200' }}">
+                                            <span>{{ $yr }}</span>
+                                            <span class="px-1.5 py-0.5 rounded-full text-[10px] {{ (int) $selectedYear === (int) $yr ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600' }}">
+                                                {{ $yrInfo['total'] }}
+                                            </span>
+                                        </a>
+                                    @endforeach
+                                    @if(empty($folderTree))
+                                        <span class="px-3 py-1 rounded-xl text-xs font-bold bg-white text-slate-600 border border-slate-200">
+                                            {{ $selectedYear }} (0)
+                                        </span>
+                                    @endif
+                                </div>
+                                <div class="text-xs text-slate-500 font-semibold flex items-center gap-1.5">
+                                    <span>Konum:</span>
+                                    <span class="px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-800 font-bold">
+                                        📁 {{ $selectedYear }}
+                                        @if(($selectedFolder ?? 'all') !== 'all' && isset($yearFolders[$selectedFolder]))
+                                            / {{ $yearFolders[$selectedFolder]['label'] }}
+                                        @else
+                                            / Tüm Aktif Kayıtlar
+                                        @endif
+                                    </span>
+                                </div>
+                            </div>
+
+                            <!-- Klasör Kartları -->
+                            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                                <a href="{{ route('form-entries.index', ['year' => $selectedYear, 'folder' => 'all']) }}"
+                                    class="p-3.5 rounded-2xl border transition-all flex flex-col justify-between gap-2 {{ ($selectedFolder ?? 'all') === 'all' ? 'bg-indigo-50 border-indigo-400 ring-2 ring-indigo-300/60 shadow-sm' : 'bg-white border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/30' }}">
+                                    <div class="flex items-center justify-between">
+                                        <span class="text-lg">📂</span>
+                                        <span class="px-2 py-0.5 rounded-full text-xs font-black bg-indigo-100 text-indigo-800">
+                                            {{ $activeYearTree['active_total'] ?? 0 }}
+                                        </span>
+                                    </div>
+                                    <div class="text-xs font-extrabold text-slate-900">{{ $selectedYear }} Tümü (Aktif)</div>
+                                </a>
+
+                                @foreach($yearFolders as $fKey => $fMeta)
+                                    @php
+                                        $iconMap = [
+                                            'approved' => '✅',
+                                            'submitted' => '⏳',
+                                            'draft' => '📝',
+                                            'rejected' => '❌',
+                                            'archived' => '📦',
+                                        ];
+                                        $activeClassMap = [
+                                            'approved' => 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-300/60 shadow-sm',
+                                            'submitted' => 'bg-amber-50 border-amber-400 ring-2 ring-amber-300/60 shadow-sm',
+                                            'draft' => 'bg-slate-100 border-slate-400 ring-2 ring-slate-300/60 shadow-sm',
+                                            'rejected' => 'bg-rose-50 border-rose-400 ring-2 ring-rose-300/60 shadow-sm',
+                                            'archived' => 'bg-zinc-100 border-zinc-500 ring-2 ring-zinc-300/60 shadow-sm',
+                                        ];
+                                        $badgeMap = [
+                                            'approved' => 'bg-emerald-100 text-emerald-800',
+                                            'submitted' => 'bg-amber-100 text-amber-800',
+                                            'draft' => 'bg-slate-200 text-slate-800',
+                                            'rejected' => 'bg-rose-100 text-rose-800',
+                                            'archived' => 'bg-zinc-200 text-zinc-800',
+                                        ];
+                                        $isActiveF = ($selectedFolder ?? 'all') === $fKey;
+                                    @endphp
+                                    <a href="{{ route('form-entries.index', ['year' => $selectedYear, 'folder' => $fKey]) }}"
+                                        class="p-3.5 rounded-2xl border transition-all flex flex-col justify-between gap-2 {{ $isActiveF ? ($activeClassMap[$fKey] ?? 'bg-indigo-50 border-indigo-400') : 'bg-white border-slate-200 hover:border-indigo-300 hover:bg-slate-50' }}">
+                                        <div class="flex items-center justify-between">
+                                            <span class="text-lg">{{ $iconMap[$fKey] ?? '📁' }}</span>
+                                            <span class="px-2 py-0.5 rounded-full text-xs font-black {{ $badgeMap[$fKey] ?? 'bg-slate-100 text-slate-700' }}">
+                                                {{ $fMeta['count'] }}
+                                            </span>
+                                        </div>
+                                        <div class="text-xs font-extrabold text-slate-900 leading-snug">{{ $fMeta['label'] }}</div>
+                                    </a>
+                                @endforeach
+                            </div>
                         </div>
                     @endif
 
@@ -399,8 +523,8 @@
                         </div>
                     </div>
 
-                    <!-- Toplu İşlem Barı (Silme Yetkisi Olanlar İçin) -->
-                    @if(!empty($canDelete) && $canDelete && $entries->count() > 0)
+                    <!-- Toplu İşlem Barı (Silme veya Arşiv Yetkisi Olanlar İçin) -->
+                    @if($hasBulkSelect && $entries->count() > 0)
                         <div x-show="selectedDeleteIds.length > 0" x-cloak
                             x-transition:enter="transition ease-out duration-150"
                             x-transition:enter-start="opacity-0 -translate-y-2"
@@ -408,36 +532,63 @@
                             x-transition:leave="transition ease-in duration-100"
                             x-transition:leave-start="opacity-100 translate-y-0"
                             x-transition:leave-end="opacity-0 -translate-y-2"
-                            class="px-4 py-3 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                            class="px-4 py-3 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-3 text-xs">
                             <div class="flex items-center gap-2">
                                 <span
-                                    class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-rose-600 text-white font-black text-xs"
+                                    class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-indigo-600 text-white font-black text-xs"
                                     x-text="selectedDeleteIds.length"></span>
-                                <span class="font-bold text-rose-950">
+                                <span class="font-bold text-slate-900">
                                     <span x-text="selectedDeleteIds.length"></span> adet form kaydı seçildi
                                 </span>
-                                <span class="text-rose-300">|</span>
+                                <span class="text-slate-300">|</span>
                                 <button type="button"
                                     @click="selectedDeleteIds = [{{ $entries->pluck('id')->implode(',') }}]"
-                                    class="text-rose-700 hover:text-rose-900 font-bold underline cursor-pointer">
+                                    class="text-indigo-700 hover:text-indigo-900 font-bold underline cursor-pointer">
                                     Sayfadaki Tümünü Seç ({{ $entries->count() }})
                                 </button>
-                                <span class="text-rose-300">·</span>
+                                <span class="text-slate-300">·</span>
                                 <button type="button" @click="selectedDeleteIds = []"
                                     class="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer">
                                     Seçimi Temizle
                                 </button>
                             </div>
-                            <div class="flex items-center gap-2">
-                                <button type="button" @click="openBulkDeleteModal = true"
-                                    class="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white font-bold rounded-xl shadow-xs transition cursor-pointer">
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16">
-                                        </path>
-                                    </svg>
-                                    <span>Seçilenleri Sil (<span x-text="selectedDeleteIds.length"></span>)</span>
-                                </button>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                @if(!empty($canArchive) && $canArchive)
+                                    @if(($selectedFolder ?? 'all') === 'archived')
+                                        <form action="{{ route('form-entries.unarchive') }}" method="POST"
+                                            @submit="if(isUnarchiving) { $event.preventDefault(); return false; } isUnarchiving = true;">
+                                            @csrf
+                                            <template x-for="id in selectedDeleteIds" :key="'unarch_' + id">
+                                                <input type="hidden" name="entry_ids[]" :value="id">
+                                            </template>
+                                            <button type="submit" :disabled="isUnarchiving"
+                                                :class="isUnarchiving ? 'opacity-60 pointer-events-none cursor-not-allowed' : ''"
+                                                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl shadow-xs transition cursor-pointer select-none">
+                                                <svg x-show="isUnarchiving" style="display: none;" class="animate-spin h-3.5 w-3.5 text-white" fill="none" viewBox="0 0 24 24">
+                                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                                </svg>
+                                                <span x-text="isUnarchiving ? 'Çıkarılıyor...' : '📤 Arşivden Çıkar (' + selectedDeleteIds.length + ')'"></span>
+                                            </button>
+                                        </form>
+                                    @else
+                                        <button type="button" @click="openArchiveFor(selectedDeleteIds, {{ (int) ($selectedYear ?? now()->year) }})"
+                                            class="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-800 hover:bg-slate-900 text-white font-bold rounded-xl shadow-xs transition cursor-pointer">
+                                            <span>📦 Seçilenleri Arşivle (<span x-text="selectedDeleteIds.length"></span>)</span>
+                                        </button>
+                                    @endif
+                                @endif
+                                @if(!empty($canDelete) && $canDelete && ($selectedFolder ?? 'all') !== 'archived')
+                                    <button type="button" @click="openBulkDeleteModal = true"
+                                        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white font-bold rounded-xl shadow-xs transition cursor-pointer">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16">
+                                            </path>
+                                        </svg>
+                                        <span>Seçilenleri Sil (<span x-text="selectedDeleteIds.length"></span>)</span>
+                                    </button>
+                                @endif
                             </div>
                         </div>
                     @endif
@@ -446,12 +597,12 @@
                         <table class="modern-entries-table w-full divide-y divide-slate-200/80">
                             <thead>
                                 <tr>
-                                    @if(!empty($canDelete) && $canDelete && $entries->count() > 0)
+                                    @if($hasBulkSelect && $entries->count() > 0)
                                         <th class="w-10 px-3 py-3 text-center">
                                             <input type="checkbox"
                                                 @change="selectedDeleteIds = $event.target.checked ? [{{ $entries->pluck('id')->implode(',') }}] : []"
                                                 :checked="selectedDeleteIds.length > 0 && selectedDeleteIds.length === {{ $entries->count() }}"
-                                                class="w-4 h-4 rounded text-rose-600 border-gray-300 focus:ring-rose-500 cursor-pointer"
+                                                class="w-4 h-4 rounded text-indigo-600 border-gray-300 focus:ring-indigo-500 cursor-pointer"
                                                 title="Sayfadaki Tümünü Seç / Kaldır">
                                         </th>
                                     @endif
@@ -489,7 +640,7 @@
                                     $entryGroups = $entries->count() > 0
                                         ? ($groupByUsers ? $entries->groupBy('user_id') : collect([0 => $entries]))
                                         : collect();
-                                    $groupColspan = (!empty($canDelete) && $canDelete ? 1 : 0) + ((isset($canViewApprover) && $canViewApprover) ? 6 : 5);
+                                    $groupColspan = ($hasBulkSelect ? 1 : 0) + ((isset($canViewApprover) && $canViewApprover) ? 6 : 5);
                                 @endphp
                                 @forelse($entryGroups as $groupUserId => $userEntries)
                                     @if($groupByUsers)
@@ -602,11 +753,11 @@
                                         @endif
                                             class="{{ $groupByUsers ? 'user-group-row' : '' }} hover:bg-indigo-50/30 transition-colors group"
                                             :class="selectedDeleteIds.includes({{ $entry->id }}) ? 'bg-rose-50/40' : ''">
-                                            @if(!empty($canDelete) && $canDelete)
+                                            @if($hasBulkSelect)
                                                 <td class="w-10 px-3 py-3 text-center" @click.stop>
                                                     <input type="checkbox" :value="{{ $entry->id }}"
                                                         x-model.number="selectedDeleteIds"
-                                                        class="w-4 h-4 rounded text-rose-600 border-gray-300 focus:ring-rose-500 cursor-pointer">
+                                                        class="w-4 h-4 rounded text-indigo-600 border-gray-300 focus:ring-indigo-500 cursor-pointer">
                                                 </td>
                                             @endif
                                             <td class="px-3.5 py-3 whitespace-nowrap">
@@ -750,6 +901,23 @@
                                                             class="text-xs font-black text-gray-900 bg-gray-50 border border-gray-200 rounded-md px-2 py-0.5 whitespace-nowrap">
                                                             {{ $entry->template->name }}
                                                         </span>
+                                                        @if($entry->is_master_merge)
+                                                            <span
+                                                                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-gradient-to-r from-indigo-600 to-purple-700 text-white shadow-2xs whitespace-nowrap">
+                                                                🔀 ANA VERİ ({{ $entry->master_merge_meta['source_count'] ?? 0 }} Form)
+                                                            </span>
+                                                        @endif
+                                                        @if($entry->is_archived)
+                                                            <span
+                                                                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-zinc-800 text-white whitespace-nowrap">
+                                                                📦 ARŞİV • {{ $entry->target_year ?: $entry->entry_date->year }}
+                                                            </span>
+                                                        @elseif($entry->target_year)
+                                                            <span
+                                                                class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200 whitespace-nowrap">
+                                                                📅 {{ $entry->target_year }}
+                                                            </span>
+                                                        @endif
                                                         @if($entry->is_consolidated)
                                                             <span
                                                                 class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-gradient-to-r from-purple-700 to-indigo-700 text-white shadow-2xs whitespace-nowrap">
@@ -900,6 +1068,30 @@
                                                         {{ __('İncele') }}
                                                     </a>
 
+                                                    @if(!empty($canArchive) && $canArchive)
+                                                        @if($entry->is_archived)
+                                                            <form action="{{ route('form-entries.unarchive') }}" method="POST" class="inline-block"
+                                                                x-data="{ unarchiving: false }"
+                                                                @submit="if(unarchiving) { $event.preventDefault(); return false; } unarchiving = true;">
+                                                                @csrf
+                                                                <input type="hidden" name="entry_ids[]" value="{{ $entry->id }}">
+                                                                <button type="submit" :disabled="unarchiving"
+                                                                    :class="unarchiving ? 'opacity-60 pointer-events-none cursor-not-allowed' : ''"
+                                                                    class="inline-flex items-center px-2 py-1.5 bg-amber-50 border border-amber-200 rounded-lg text-xs font-bold text-amber-800 hover:bg-amber-100 transition-all shadow-2xs cursor-pointer"
+                                                                    title="Arşivden Çıkar">
+                                                                    <span x-text="unarchiving ? '...' : '📤 Çıkar'">📤 Çıkar</span>
+                                                                </button>
+                                                            </form>
+                                                        @else
+                                                            <button type="button"
+                                                                @click="openArchiveFor([{{ $entry->id }}], {{ (int) ($entry->target_year ?: $entry->entry_date->year) }})"
+                                                                class="inline-flex items-center px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-100 transition-all shadow-2xs cursor-pointer"
+                                                                title="Yıl Arşivine Al ve Kilitle">
+                                                                📦 Arşivle
+                                                            </button>
+                                                        @endif
+                                                    @endif
+
                                                     @if(!empty($canConsolidate) && $canConsolidate && $entry->is_consolidated && (Auth::id() === $entry->user_id || Auth::user()->id === 1 || (Auth::user()->role && Auth::user()->role->slug === 'sistem_yoneticisi')))
                                                         <div x-data="{ openDissolve: false }" class="inline-block text-left">
                                                             <button type="button" @click="openDissolve = true"
@@ -1008,7 +1200,7 @@
                                                         </div>
                                                     @endif
 
-                                                    @if(app(\App\Services\PermissionS::class)->hasPermission(Auth::user(), 'form_entries.delete') || ($entry->user_id === Auth::id() && $entry->status === 'draft'))
+                                                    @if(!$entry->is_archived && (app(\App\Services\PermissionS::class)->hasPermission(Auth::user(), 'form_entries.delete') || ($entry->user_id === Auth::id() && $entry->status === 'draft')))
                                                         <div x-data="{ open: false }" class="inline-block">
                                                             <button @click="open = true"
                                                                 class="inline-flex items-center px-2 py-1.5 bg-white border border-gray-200 rounded-lg text-xs font-bold text-red-600 hover:text-red-900 hover:bg-red-50 hover:border-red-300 transition-all shadow-2xs cursor-pointer">
@@ -1536,6 +1728,54 @@
                                         :disabled="isDeletingBulk"
                                         class="inline-flex justify-center px-4 py-2 bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 text-xs font-bold rounded-xl shadow-2xs transition cursor-pointer disabled:opacity-50">
                                         Vazgeç
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            @endif
+
+            @if(!empty($canArchive) && $canArchive)
+                <!-- Arşivleme Onay Modalı -->
+                <div x-show="openArchiveModal" style="display: none;"
+                    class="fixed inset-0 z-50 overflow-y-auto whitespace-normal" role="dialog" aria-modal="true">
+                    <div class="flex items-center justify-center min-h-screen px-4 py-8">
+                        <div x-show="openArchiveModal" @click="if(!isArchiving) openArchiveModal = false"
+                            class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs transition-opacity"></div>
+
+                        <div x-show="openArchiveModal"
+                            class="relative z-10 bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden text-left">
+                            <form action="{{ route('form-entries.archive') }}" method="POST"
+                                @submit="if(isArchiving) { $event.preventDefault(); return false; } isArchiving = true;">
+                                @csrf
+                                <template x-for="id in archiveTargetIds" :key="'arch_' + id">
+                                    <input type="hidden" name="entry_ids[]" :value="id">
+                                </template>
+                                <div class="p-5 space-y-3">
+                                    <h3 class="text-base font-black text-slate-900">📦 Seçilen <span x-text="archiveTargetIds.length"></span> Formu Arşivle</h3>
+                                    <p class="text-xs text-slate-600 leading-relaxed">
+                                        Arşivlenen formlar ilgili yılın <strong>Arşivlenenler</strong> klasörüne taşınır ve düzenleme/onay/silme işlemlerine karşı kilitlenir.
+                                    </p>
+                                    <div>
+                                        <label class="block text-xs font-bold text-slate-700 mb-1">Hedef Arşiv Yılı</label>
+                                        <input type="number" name="target_year" x-model.number="archiveTargetYear" min="2000" max="2100" required
+                                            class="w-full rounded-xl border-slate-300 text-xs font-bold focus:ring-indigo-500 focus:border-indigo-500">
+                                    </div>
+                                </div>
+                                <div class="bg-slate-50 px-5 py-3 border-t border-slate-100 flex items-center justify-end gap-2">
+                                    <button type="button" @click="if(!isArchiving) openArchiveModal = false" :disabled="isArchiving"
+                                        class="px-4 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer disabled:opacity-50">
+                                        Vazgeç
+                                    </button>
+                                    <button type="submit" :disabled="isArchiving"
+                                        :class="isArchiving ? 'opacity-60 pointer-events-none cursor-not-allowed' : ''"
+                                        class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold cursor-pointer select-none">
+                                        <svg x-show="isArchiving" style="display: none;" class="animate-spin h-3.5 w-3.5 text-white" fill="none" viewBox="0 0 24 24">
+                                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                        </svg>
+                                        <span x-text="isArchiving ? 'Arşivleniyor...' : 'Evet, Arşivle'">Evet, Arşivle</span>
                                     </button>
                                 </div>
                             </form>

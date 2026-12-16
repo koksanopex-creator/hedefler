@@ -428,11 +428,14 @@
                         if ($navUser) {
                             $permS = app(\App\Services\PermissionS::class);
                             if ($permS->hasPermission($navUser, 'form_entries.approve')) {
-                                $navPendingCount = \App\Models\FormEntryM::where('status', 'submitted')->count();
+                                $navPendingCount = \App\Models\FormEntryM::where('status', 'submitted')
+                                    ->where('is_master_merge', false)
+                                    ->count();
                             } elseif ($permS->hasPermission($navUser, 'form_entries.approve_group')) {
                                 $managedGIds = $navUser->managedGroups->pluck('id')->toArray();
                                 $allGIds = array_unique(array_filter(array_merge([$navUser->group_id], $managedGIds)));
                                 $navPendingCount = \App\Models\FormEntryM::where('status', 'submitted')
+                                    ->where('is_master_merge', false)
                                     ->whereHas('user', fn($q) => $q->whereIn('group_id', $allGIds))
                                     ->count();
                             }
@@ -444,12 +447,13 @@
                         $canAccessUsers = Auth::user()->can('users.view_all') || Auth::user()->can('users.view_group') || Auth::user()->can('users.view') || Auth::user()->can('users.manage') || (Auth::user()->managedGroups && Auth::user()->managedGroups->isNotEmpty());
                         $canAccessGroups = Auth::user()->can('groups.manage');
                         $canAccessMasterData = Auth::user()->can('master_data.manage');
+                        $canAccessMasterForms = $isSuperAdminUser || Auth::user()->can('form_entries.master_merge');
                         $canAccessRoles = Auth::user()->can('roles.manage');
                         $canAccessActiveSessions = Auth::user()->can('system.active_sessions');
                         $canAccessSettings = Auth::user()->can('settings.manage');
 
-                        $canAccessYonetim = $canAccessUsers || $canAccessGroups || $canAccessMasterData || $canAccessRoles || $canAccessActiveSessions || $canAccessSettings;
-                        $isYonetimActive = request()->routeIs('users.*', 'groups.*', 'master_data.*', 'roles.*', 'system.active_sessions*', 'settings.*');
+                        $canAccessYonetim = $canAccessUsers || $canAccessGroups || $canAccessMasterData || $canAccessMasterForms || $canAccessRoles || $canAccessActiveSessions || $canAccessSettings;
+                        $isYonetimActive = request()->routeIs('users.*', 'groups.*', 'master_data.*', 'master-forms.*', 'roles.*', 'system.active_sessions*', 'settings.*');
                     @endphp
 
                     <!-- Masaüstü Linkler: SIFIR TAŞMA / SCROLLBAR YOK -->
@@ -637,6 +641,24 @@
                                                     <div class="leading-tight">{{ __('Master Data') }}</div>
                                                     <div class="text-[10px] text-slate-400 group-hover:text-slate-500 truncate">
                                                         {{ __('Şirket, tesis ve lokasyonlar') }}</div>
+                                                </div>
+                                            </a>
+                                        @endif
+
+                                        @if($canAccessMasterForms)
+                                            <a href="{{ route('master-forms.index') }}"
+                                                class="flex items-center gap-3 px-3 py-2 rounded-xl text-xs transition-colors group {{ request()->routeIs('master-forms.*') ? 'bg-purple-50 text-purple-900 font-bold' : 'text-slate-700 hover:bg-purple-50/50 hover:text-purple-700 font-medium' }}">
+                                                <div
+                                                    class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 {{ request()->routeIs('master-forms.*') ? 'bg-purple-600 text-white shadow-xs' : 'bg-purple-50 text-purple-600 group-hover:bg-purple-100' }}">
+                                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                            d="M4 6h16M4 12h10m-10 6h16"></path>
+                                                    </svg>
+                                                </div>
+                                                <div class="flex-1 min-w-0">
+                                                    <div class="leading-tight">{{ __('Ana Veri Formları (Hibrit)') }}</div>
+                                                    <div class="text-[10px] text-slate-400 group-hover:text-slate-500 truncate">
+                                                        {{ __('Sistem yöneticisine özel hibrit ana veri alanı') }}</div>
                                                 </div>
                                             </a>
                                         @endif
@@ -883,6 +905,20 @@
                                     </svg>
                                 </span>
                                 <span>{{ __('Master Data') }}</span>
+                            </a>
+                        @endif
+
+                        @if($canAccessMasterForms)
+                            <a href="{{ route('master-forms.index') }}"
+                                class="flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors {{ request()->routeIs('master-forms.*') ? 'bg-purple-50 text-purple-800 font-bold border-l-4 border-purple-600' : 'text-slate-700 hover:bg-purple-50/50 hover:text-purple-700' }}">
+                                <span
+                                    class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 {{ request()->routeIs('master-forms.*') ? 'bg-purple-600 text-white' : 'bg-purple-50 text-purple-600' }}">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M4 6h16M4 12h10m-10 6h16"></path>
+                                    </svg>
+                                </span>
+                                <span>{{ __('Ana Veri Formları (Hibrit)') }}</span>
                             </a>
                         @endif
 

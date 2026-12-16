@@ -145,7 +145,16 @@ Route::middleware(['auth'])->group(function () {
     Route::post('user-preferences/pinned-columns', [FormEntryC::class, 'savePinnedColumns'])->name('user-preferences.pinned-columns');
     Route::post('form-entries/consolidate', [FormEntryC::class, 'consolidate'])->name('form-entries.consolidate');
     Route::post('form-entries/{formEntry}/dissolve', [FormEntryC::class, 'dissolve'])->name('form-entries.dissolve');
+    Route::get('master-forms', [FormEntryC::class, 'masterFormsIndex'])->name('master-forms.index');
+    Route::get('form-entries/master-merge/preview', [FormEntryC::class, 'masterMergePreview'])->name('form-entries.master-merge.preview');
+    Route::post('form-entries/master-merge', [FormEntryC::class, 'createMasterMerge'])->name('form-entries.master-merge.store');
+    Route::post('form-entries/{formEntry}/save-as', [FormEntryC::class, 'saveAsMasterMerge'])->name('form-entries.master-merge.save-as');
+    Route::post('form-entries/archive', [FormEntryC::class, 'archiveEntries'])->name('form-entries.archive');
+    Route::post('form-entries/unarchive', [FormEntryC::class, 'unarchiveEntries'])->name('form-entries.unarchive');
     Route::post('form-entries/bulk-destroy', [FormEntryC::class, 'bulkDestroy'])->name('form-entries.bulk-destroy');
+    Route::get('form-entries/{formEntry}/versions-data', [FormEntryC::class, 'versionsData'])
+        ->middleware('throttle:30,1')
+        ->name('form-entries.versions-data');
     Route::resource('form-entries', FormEntryC::class)->only(['index', 'show', 'edit', 'update', 'destroy'])->parameters(['form-entries' => 'formEntry']);
 });
 

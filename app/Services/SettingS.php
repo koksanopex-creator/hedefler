@@ -42,6 +42,7 @@ class SettingS
             }
             return [
                 'form_revision_enabled' => true,
+                'folder_view_enabled' => false,
                 'basvurular_acik' => true,
             ];
         });

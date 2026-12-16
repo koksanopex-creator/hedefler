@@ -187,9 +187,9 @@
                     </div>
                 </div>
 
-                <form action="{{ route('settings.general.update') }}" method="POST">
+                <form action="{{ route('settings.general.update') }}" method="POST" x-data="{ saving: false }" @submit="if (saving) { $event.preventDefault(); return; } saving = true;">
                     @csrf
-                    <div class="p-6">
+                    <div class="p-6 space-y-4">
                         <div class="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 rounded-2xl border border-gray-100 bg-gray-50/60 hover:bg-gray-50 transition gap-4">
                             <div class="flex items-start gap-4">
                                 <div class="w-10 h-10 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0 mt-0.5">
@@ -220,13 +220,45 @@
                                 </label>
                             </div>
                         </div>
+
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 rounded-2xl border border-gray-100 bg-gray-50/60 hover:bg-gray-50 transition gap-4">
+                            <div class="flex items-start gap-4">
+                                <div class="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 mt-0.5">
+                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"></path>
+                                    </svg>
+                                </div>
+                                <div class="space-y-1">
+                                    <label for="folder_view_enabled" class="text-sm font-bold text-gray-900 cursor-pointer flex items-center gap-2">
+                                        Yıla Endeksli Klasör & Arşiv Görünümünü Etkinleştir
+                                        @if(!empty($folderViewEnabled))
+                                            <span class="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">{{ __('Açık') }}</span>
+                                        @else
+                                            <span class="text-[10px] font-bold text-gray-600 bg-gray-200 px-2 py-0.5 rounded-full">{{ __('Kapalı') }}</span>
+                                        @endif
+                                    </label>
+                                    <p class="text-xs text-gray-500 leading-relaxed max-w-3xl">
+                                        Kapalıyken Veri Girişleri ekranı klasik liste halinde çalışır. Açıkken formlar hedef yılına (örn. <strong>2027</strong>) ve durumuna (<em>Onaylananlar, Onay Bekleyenler, Taslaklar, Reddedilenler, Arşivlenenler</em>) göre klasörlenir; her kullanıcı yalnızca yetki filtresine uyan kayıtları görür. Hangi rollerin klasörleri görebileceği
+                                        <a href="{{ route('roles.matrix') }}" class="text-indigo-600 font-semibold hover:underline">Yetki Matrisi</a> üzerinden dinamik ayarlanır.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div class="sm:shrink-0 flex items-center justify-end">
+                                <label class="relative inline-flex items-center cursor-pointer select-none">
+                                    <input type="checkbox" id="folder_view_enabled" name="folder_view_enabled" value="1" {{ !empty($folderViewEnabled) ? 'checked' : '' }} class="sr-only peer">
+                                    <div class="w-12 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                                </label>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="px-6 py-3.5 bg-gray-50/80 border-t border-gray-100 flex items-center justify-between">
                         <span class="text-xs text-gray-400">{{ __('Değişikliklerin yürürlüğe girmesi için ayarları kaydedin.') }}</span>
-                        <button type="submit" class="px-5 py-2 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-700 shadow-md transition hover:shadow-lg inline-flex items-center gap-1.5">
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
-                            Ayarları Kaydet
+                        <button type="submit" :disabled="saving" :class="{'opacity-60 pointer-events-none cursor-not-allowed': saving}" class="px-5 py-2 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-700 shadow-md transition hover:shadow-lg inline-flex items-center gap-1.5">
+                            <svg x-show="!saving" class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+                            <svg x-show="saving" x-cloak class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
+                            <span x-text="saving ? 'Kaydediliyor...' : 'Ayarları Kaydet'">Ayarları Kaydet</span>
                         </button>
                     </div>
                 </form>

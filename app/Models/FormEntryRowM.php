@@ -7,7 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 class FormEntryRowM extends Model
 {
     protected $table = 'form_entry_rows';
-    protected $fillable = ['form_entry_id', 'row_order'];
+    protected $fillable = ['form_entry_id', 'row_order', 'source_entry_id', 'source_status', 'source_user_name'];
 
     public function entry()
     {

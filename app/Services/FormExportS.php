@@ -16,6 +16,7 @@ use PhpOffice\PhpSpreadsheet\Style\Fill;
 use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 
 class FormExportS
@@ -27,17 +28,25 @@ class FormExportS
      */
     public function exportToExcel(FormEntryM $formEntry, array $filters = [])
     {
-        $formEntry->load(['template.fields', 'rows.values', 'user']);
+        $formEntry->loadMissing(['template.fields', 'user']);
         $templateId = $formEntry->template->id;
-        
+
         $templatePath = storage_path("app/templates/template_{$templateId}.xlsx");
+        $hasTemplate = file_exists($templatePath);
 
         // Snapshot veya canlı şablon alanları
-        $fieldsToExport = $formEntry->template_snapshot 
-            ? json_decode(json_encode($formEntry->template_snapshot)) 
+        $fieldsToExport = $formEntry->template_snapshot
+            ? json_decode(json_encode($formEntry->template_snapshot))
             : $formEntry->template->fields;
 
-        if (file_exists($templatePath)) {
+        $fieldsList = [];
+        foreach ($fieldsToExport as $field) {
+            $fieldsList[] = is_array($field) ? (object) $field : $field;
+        }
+
+        $includeMasterStatusCols = $formEntry->isMasterMerge() && $formEntry->hasStatusTag();
+
+        if ($hasTemplate) {
             // Şablona göre dışa aktar
             $spreadsheet = IOFactory::load($templatePath);
             $sheet = $spreadsheet->getActiveSheet();
@@ -50,88 +59,211 @@ class FormExportS
 
             // Sütun Başlıkları 1. satır (Sıra No olmadan doğrudan A sütunundan başlar)
             $colIndex = 1;
-            foreach ($fieldsToExport as $field) {
-                $sheet->setCellValue([$colIndex++, 1], $field->label);
+            foreach ($fieldsList as $fieldObj) {
+                $sheet->setCellValue([$colIndex++, 1], $fieldObj->label);
             }
-            
+            if ($includeMasterStatusCols) {
+                $sheet->setCellValue([$colIndex++, 1], 'KAYNAK DURUM');
+                $sheet->setCellValue([$colIndex++, 1], 'KAYNAK KULLANICI');
+            }
+
             // Başlık Stili (Mavi Arkaplan, Beyaz Yazı, Daha Büyük Boyut)
             $headerRange = 'A1:' . $sheet->getHighestColumn() . '1';
             $sheet->getStyle($headerRange)->getFont()->setBold(true)->getColor()->setARGB('FFFFFFFF');
             $sheet->getStyle($headerRange)->getFont()->setSize(13);
-            $sheet->getStyle($headerRange)->getFill()->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
+            $sheet->getStyle($headerRange)->getFill()->setFillType(Fill::FILL_SOLID)
                 ->getStartColor()->setARGB('FF1E3A8A'); // Koyu Mavi (Tailwind indigo-900 civarı)
 
             // Başlık Satırını dondur
             $sheet->freezePane('A2');
         }
 
-        // Verileri Yaz
-        $startRow = file_exists($templatePath) ? 6 : 2; // Dinamikse 2. satırdan başlar
-        
-        // Gelen filtrelere göre satırları süz
-        $rowsToExport = collect($formEntry->rows)->filter(function($row) use ($filters) {
-            foreach ($filters as $fieldId => $allowedValues) {
-                if (empty($allowedValues)) continue;
-                
-                $valObj = $row->values->where('form_field_id', $fieldId)->first();
-                $val = trim((string)($valObj->value ?? ''));
-                
-                if (!in_array($val, $allowedValues)) {
-                    return false;
-                }
-            }
-            return true;
-        })->values(); // Reset array keys
-        
-        foreach ($rowsToExport as $rowIndex => $row) {
-            $currentRow = $startRow + $rowIndex;
-            $colIndex = 1;
+        if ($hasTemplate && $includeMasterStatusCols) {
+            $extraCol1 = count($fieldsList) + 1;
+            $extraCol2 = count($fieldsList) + 2;
+            $sheet->setCellValue([$extraCol1, 5], 'KAYNAK DURUM');
+            $sheet->setCellValue([$extraCol2, 5], 'KAYNAK KULLANICI');
+            $extraRange = Coordinate::stringFromColumnIndex($extraCol1) . '5:' . Coordinate::stringFromColumnIndex($extraCol2) . '5';
+            $sheet->getStyle($extraRange)->getFont()->setBold(true)->getColor()->setARGB('FFFFFFFF');
+            $sheet->getStyle($extraRange)->getFill()->setFillType(Fill::FILL_SOLID)->getStartColor()->setARGB('FF312E81');
+        }
 
-            foreach ($fieldsToExport as $field) {
-                $fieldObj = is_array($field) ? (object)$field : $field;
-                $valObj = $row->values->where('form_field_id', $fieldObj->id)->first();
-                $val = $valObj ? $valObj->value : '';
+        // Verileri Eloquent hidrasyonu olmadan hafif sorguda O(1) erişimli haritaya çek
+        $rowMetaRecords = DB::table('form_entry_rows')
+            ->where('form_entry_id', $formEntry->id)
+            ->orderBy('row_order')
+            ->get(['id', 'source_status', 'source_user_name']);
 
-                // Pasiflik kontrolü
-                $isPassive = false;
-                if (!empty($fieldObj->condition_field_id)) {
-                    $condValObj = $row->values->where('form_field_id', $fieldObj->condition_field_id)->first();
-                    $condVal = $condValObj ? $condValObj->value : null;
-                    $isPassive = $this->isFieldPassiveForValue($fieldObj, $condVal);
-                }
+        $rowIds = [];
+        $rowSourceMeta = [];
+        foreach ($rowMetaRecords as $rm) {
+            $rowIds[] = (int) $rm->id;
+            $rowSourceMeta[(int) $rm->id] = [
+                'status' => $rm->source_status,
+                'user_name' => $rm->source_user_name,
+            ];
+        }
 
-                $cellCoord = [$colIndex, $currentRow];
-                $colLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($colIndex);
+        $valuesByRow = [];
+        if (!empty($rowIds)) {
+            $rawValues = DB::table('form_entry_values as v')
+                ->join('form_entry_rows as r', 'r.id', '=', 'v.form_entry_row_id')
+                ->where('r.form_entry_id', $formEntry->id)
+                ->get(['v.form_entry_row_id', 'v.form_field_id', 'v.value']);
 
-                if ($isPassive) {
-                    $sheet->setCellValue($cellCoord, '-');
-                    if (!file_exists($templatePath)) {
-                        $sheet->getStyle($colLetter . $currentRow)->getFill()->setFillType(Fill::FILL_SOLID)
-                            ->getStartColor()->setARGB('FFF1F5F9');
-                        $sheet->getStyle($colLetter . $currentRow)->getFont()->getColor()->setARGB('FF94A3B8');
-                        $sheet->getStyle($colLetter . $currentRow)->getAlignment()->setHorizontal(Alignment::HORIZONTAL_CENTER);
-                    }
-                } else {
-                    // Sayısal değerse sayı olarak yaz ve binlik ayraçlı format (#,##0.00) uygula
-                    $numericVal = $fieldObj->type === 'number' ? $this->parseNumericValue($val) : null;
-                    if ($numericVal !== null) {
-                        $sheet->setCellValue($cellCoord, $numericVal);
-                        $sheet->getStyle($colLetter . $currentRow)->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_NUMBER_COMMA_SEPARATED1);
-                    } else {
-                        $sheet->setCellValue($cellCoord, (string) $val);
-                    }
-                }
-                
-                $colIndex++;
+            foreach ($rawValues as $rv) {
+                $valuesByRow[$rv->form_entry_row_id][$rv->form_field_id] = $rv->value;
             }
         }
 
-        $lastDataRow = $startRow + $rowsToExport->count();
+        // Aktif filtreleri O(1) lookup ile süz
+        $activeFilters = [];
+        foreach ($filters as $fieldId => $allowedValues) {
+            if (!empty($allowedValues) && is_array($allowedValues)) {
+                $activeFilters[$fieldId] = array_flip(array_map('strval', $allowedValues));
+            }
+        }
+
+        $filteredRowIds = [];
+        if (empty($activeFilters)) {
+            $filteredRowIds = $rowIds;
+        } else {
+            foreach ($rowIds as $rId) {
+                $rowMap = $valuesByRow[$rId] ?? [];
+                $matched = true;
+                foreach ($activeFilters as $fieldId => $allowedFlip) {
+                    $val = trim((string) ($rowMap[$fieldId] ?? ''));
+                    if (!isset($allowedFlip[$val])) {
+                        $matched = false;
+                        break;
+                    }
+                }
+                if ($matched) {
+                    $filteredRowIds[] = $rId;
+                }
+            }
+        }
+
+        $startRow = $hasTemplate ? 6 : 2; // Dinamikse 2. satırdan başlar
+        $colCount = count($fieldsList);
+        $colLetters = [];
+        $colMaxLens = [];
+        $numericColLetters = [];
+        for ($i = 0; $i < $colCount; $i++) {
+            $letter = Coordinate::stringFromColumnIndex($i + 1);
+            $colLetters[$i] = $letter;
+            $colMaxLens[$i] = mb_strlen((string) ($fieldsList[$i]->label ?? ''), 'UTF-8');
+            if (($fieldsList[$i]->type ?? null) === 'number') {
+                $numericColLetters[$letter] = true;
+            }
+        }
+
+        // Tüm veri satırlarını tek 2B matriste hazırla + pasif dikey aralıkları grupla
+        $matrix = [];
+        $passiveRanges = []; // colLetter => [[startRow, endRow], ...]
+        $passiveOpenStart = []; // colLetter => int|null
+
+        foreach ($filteredRowIds as $rowIndex => $rId) {
+            $currentRow = $startRow + $rowIndex;
+            $rowMap = $valuesByRow[$rId] ?? [];
+            $rowCells = [];
+
+            for ($i = 0; $i < $colCount; $i++) {
+                $fieldObj = $fieldsList[$i];
+                $colLetter = $colLetters[$i];
+                $val = $rowMap[$fieldObj->id] ?? '';
+
+                $isPassive = false;
+                if (!empty($fieldObj->condition_field_id)) {
+                    $condVal = $rowMap[$fieldObj->condition_field_id] ?? null;
+                    $isPassive = $this->isFieldPassiveForValue($fieldObj, $condVal !== null ? (string) $condVal : null);
+                }
+
+                if ($isPassive) {
+                    $rowCells[] = '-';
+                    if (!isset($passiveOpenStart[$colLetter])) {
+                        $passiveOpenStart[$colLetter] = $currentRow;
+                    }
+                } else {
+                    if (isset($passiveOpenStart[$colLetter])) {
+                        $passiveRanges[$colLetter][] = [$passiveOpenStart[$colLetter], $currentRow - 1];
+                        unset($passiveOpenStart[$colLetter]);
+                    }
+
+                    $numericVal = ($fieldObj->type ?? null) === 'number' ? $this->parseNumericValue($val) : null;
+                    if ($numericVal !== null) {
+                        $rowCells[] = $numericVal;
+                        $len = strlen(number_format($numericVal, 2, ',', '.'));
+                    } else {
+                        $strVal = (string) $val;
+                        $rowCells[] = $strVal;
+                        $len = mb_strlen($strVal, 'UTF-8');
+                    }
+
+                    if ($len > $colMaxLens[$i]) {
+                        $colMaxLens[$i] = $len;
+                    }
+                }
+            }
+
+            if ($includeMasterStatusCols) {
+                $srcMeta = $rowSourceMeta[$rId] ?? [];
+                $rawSt = (string) ($srcMeta['status'] ?? '');
+                $statusLabel = FormMasterMergeS::STATUS_LABELS[$rawSt] ?? ($rawSt ?: '-');
+                $userNameLabel = (string) ($srcMeta['user_name'] ?? '-');
+                $rowCells[] = $statusLabel;
+                $rowCells[] = $userNameLabel;
+            }
+
+            $matrix[] = $rowCells;
+        }
+
+        $exportRowCount = count($filteredRowIds);
+        $endDataRow = $startRow + $exportRowCount - 1;
+        foreach ($passiveOpenStart as $colLetter => $openStart) {
+            $passiveRanges[$colLetter][] = [$openStart, $endDataRow];
+        }
+
+        if (!empty($matrix)) {
+            $sheet->fromArray($matrix, null, 'A' . $startRow, true);
+
+            // Sayısal sütun formatını hücre başına değil, tüm sütun aralığına tek seferde uygula
+            foreach ($numericColLetters as $colLetter => $_) {
+                $sheet->getStyle("{$colLetter}{$startRow}:{$colLetter}{$endDataRow}")
+                    ->getNumberFormat()
+                    ->setFormatCode(NumberFormat::FORMAT_NUMBER_COMMA_SEPARATED1);
+            }
+
+            // Pasif hücre stillerini yalnızca özel şablon yoksa bitişik dikey aralıklar üzerinden uygula
+            if (!$hasTemplate && !empty($passiveRanges)) {
+                $passiveStyle = [
+                    'fill' => [
+                        'fillType' => Fill::FILL_SOLID,
+                        'startColor' => ['argb' => 'FFF1F5F9'],
+                    ],
+                    'font' => [
+                        'color' => ['argb' => 'FF94A3B8'],
+                    ],
+                    'alignment' => [
+                        'horizontal' => Alignment::HORIZONTAL_CENTER,
+                    ],
+                ];
+                foreach ($passiveRanges as $colLetter => $ranges) {
+                    foreach ($ranges as [$rStart, $rEnd]) {
+                        $coordRange = $rStart === $rEnd
+                            ? "{$colLetter}{$rStart}"
+                            : "{$colLetter}{$rStart}:{$colLetter}{$rEnd}";
+                        $sheet->getStyle($coordRange)->applyFromArray($passiveStyle);
+                    }
+                }
+            }
+        }
+
+        $lastDataRow = $startRow + $exportRowCount;
 
         // Alt Toplam (Eğer açıksa ve sıfırdan oluşturulmuşsa)
-        if (!file_exists($templatePath) && $formEntry->template->show_row_totals) {
-            $firstField = collect($fieldsToExport)->first();
-            $firstFieldObj = is_array($firstField) ? (object) $firstField : $firstField;
+        if (!$hasTemplate && $formEntry->template->show_row_totals) {
+            $firstFieldObj = $fieldsList[0] ?? null;
             $firstFieldIsSummable = $firstFieldObj && !empty($firstFieldObj->is_summable) && ($firstFieldObj->type ?? null) === 'number';
             if (!$firstFieldIsSummable) {
                 $sheet->setCellValue('A' . $lastDataRow, 'TOPLAM:');
@@ -139,11 +271,12 @@ class FormExportS
             }
 
             $colIndex = 1;
-            foreach ($fieldsToExport as $field) {
-                $fieldObj = is_array($field) ? (object)$field : $field;
+            foreach ($fieldsList as $fieldObj) {
                 if (!empty($fieldObj->is_summable) && ($fieldObj->type ?? null) === 'number') {
-                    $colLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($colIndex);
-                    $formula = '=SUM(' . $colLetter . $startRow . ':' . $colLetter . ($lastDataRow - 1) . ')';
+                    $colLetter = Coordinate::stringFromColumnIndex($colIndex);
+                    $formula = $exportRowCount > 0
+                        ? '=SUM(' . $colLetter . $startRow . ':' . $colLetter . ($lastDataRow - 1) . ')'
+                        : 0;
                     $sheet->setCellValue($colLetter . $lastDataRow, $formula);
                     $sheet->getStyle($colLetter . $lastDataRow)->getFont()->setBold(true);
                     $sheet->getStyle($colLetter . $lastDataRow)->getNumberFormat()->setFormatCode(NumberFormat::FORMAT_NUMBER_COMMA_SEPARATED1);
@@ -154,31 +287,36 @@ class FormExportS
         }
 
         // Genel Bilgiler (Meta data) en alta ekleniyor
-        if (!file_exists($templatePath)) {
+        if (!$hasTemplate) {
             $metaRow = $lastDataRow + 1;
-            
+
             $sheet->setCellValue('A' . $metaRow, 'Form Adı:');
             $sheet->setCellValue('B' . $metaRow, $formEntry->template->name);
-            
+
             $sheet->setCellValue('A' . ($metaRow + 1), 'Kullanıcı:');
             $sheet->setCellValue('B' . ($metaRow + 1), $formEntry->user->name);
-            
+
             $sheet->setCellValue('A' . ($metaRow + 2), 'Tarih:');
             $sheet->setCellValue('B' . ($metaRow + 2), $formEntry->entry_date->format('d.m.Y'));
-            
+
             $statusText = $formEntry->status === 'draft' ? 'TASLAK' : strtoupper($formEntry->status);
             $sheet->setCellValue('A' . ($metaRow + 3), 'Durum:');
             $sheet->setCellValue('B' . ($metaRow + 3), $statusText);
 
             $sheet->getStyle("A{$metaRow}:A" . ($metaRow + 3))->getFont()->setBold(true);
 
-            // Autofit Tüm Sütunlar
-            $highestColumn = $sheet->getHighestDataColumn();
-            $highestColumnIndex = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($highestColumn);
-            for ($i = 1; $i <= $highestColumnIndex; $i++) {
-                $colLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($i);
-                $sheet->getColumnDimension($colLetter)->setAutoSize(true);
+            // setAutoSize yerine hesaplanan maksimum karakter uzunluğuyla hızlı sütun genişliği (0ms)
+            for ($i = 0; $i < $colCount; $i++) {
+                $width = min(max((int) $colMaxLens[$i] + 4, 14), 48);
+                $sheet->getColumnDimension($colLetters[$i])->setWidth($width);
             }
+            if ($includeMasterStatusCols) {
+                $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($colCount + 1))->setWidth(20);
+                $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($colCount + 2))->setWidth(28);
+            }
+        } elseif ($includeMasterStatusCols) {
+            $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($colCount + 1))->setWidth(20);
+            $sheet->getColumnDimension(Coordinate::stringFromColumnIndex($colCount + 2))->setWidth(28);
         }
 
         // Dosyayı oluştur ve indir

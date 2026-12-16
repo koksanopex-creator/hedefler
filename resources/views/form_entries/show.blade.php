@@ -1,4 +1,5 @@
 @section('title', 'Veri Detayı')
+<x-app-layout>
 <style>
     body.cursor-wait,
     body.cursor-wait * {
@@ -113,14 +114,46 @@
         background: #3730a3 !important;
     }
 </style>
-<x-app-layout>
     <x-slot name="header">
         <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3" x-data>
             <div>
-                <h2 class="font-extrabold text-xl sm:text-2xl text-gray-900 tracking-tight">
-                    {{ $formEntry->template->name }} {{ __('Detayları') }}
-                </h2>
-                <p class="text-sm text-gray-500 mt-0.5">{{ $formEntry->entry_date->translatedFormat('d F Y, l') }}</p>
+                <div class="flex items-center gap-2 flex-wrap">
+                    @if($formEntry->isMasterMerge())
+                        <a href="{{ route('master-forms.index') }}"
+                            x-data="{ going: false }"
+                            @pageshow.window="going = false"
+                            @click="if(going) { $event.preventDefault(); return false; } going = true;"
+                            :class="going ? 'opacity-60 pointer-events-none cursor-not-allowed' : ''"
+                            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition select-none">
+                            <svg x-show="going" style="display: none;" class="animate-spin h-3.5 w-3.5 text-indigo-700" fill="none" viewBox="0 0 24 24">
+                                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                            </svg>
+                            <span x-text="going ? '{{ __('Yönlendiriliyor...') }}' : '← {{ __('Ana Veri Formları') }}'">← {{ __('Ana Veri Formları') }}</span>
+                        </a>
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider bg-indigo-600 text-white shadow-2xs">
+                            {{ __('ANA VERİ FORMU') }}
+                        </span>
+                    @endif
+                    @if($formEntry->isArchived())
+                        <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider bg-slate-800 text-amber-300 border border-slate-700 shadow-2xs">
+                            📦 {{ __('ARŞİVLENDİ') }} ({{ $formEntry->target_year ?? $formEntry->entry_date?->format('Y') }})
+                        </span>
+                    @endif
+                    <h2 class="font-extrabold text-xl sm:text-2xl text-gray-900 tracking-tight">
+                        @if($formEntry->isMasterMerge())
+                            {{ $formEntry->formatted_title }}
+                        @else
+                            {{ $formEntry->template->name }} {{ __('Detayları') }}
+                        @endif
+                    </h2>
+                </div>
+                <p class="text-sm text-gray-500 mt-0.5">
+                    {{ $formEntry->entry_date->translatedFormat('d F Y, l') }}
+                    @if($formEntry->target_year)
+                        <span class="ml-2 text-xs font-bold text-indigo-600">&bull; {{ __('Hedef Yılı') }}: {{ $formEntry->target_year }}</span>
+                    @endif
+                </p>
             </div>
 
             <div class="flex items-center gap-3 flex-wrap">
@@ -193,9 +226,45 @@
                     </button>
                 @endif
 
+                @if(!empty($canArchive) && $canArchive)
+                    @if($formEntry->isArchived())
+                        <form action="{{ route('form-entries.unarchive') }}" method="POST" x-data="{ unarchiving: false }"
+                            @submit="if(unarchiving) { $event.preventDefault(); return false; } unarchiving = true; document.body.classList.add('cursor-wait');">
+                            @csrf
+                            <input type="hidden" name="entry_ids[]" value="{{ $formEntry->id }}">
+                            <button type="submit" :disabled="unarchiving"
+                                :class="unarchiving ? 'opacity-60 cursor-wait pointer-events-none' : ''"
+                                class="inline-flex items-center px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-lg shadow-sm transition gap-1.5 cursor-pointer">
+                                <svg x-show="unarchiving" style="display: none;" class="animate-spin w-3.5 h-3.5 text-white" fill="none" viewBox="0 0 24 24">
+                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                                <span x-text="unarchiving ? '{{ __('Çıkarılıyor...') }}' : '{{ __('Arşivden Çıkar') }}'">{{ __('Arşivden Çıkar') }}</span>
+                            </button>
+                        </form>
+                    @else
+                        <form action="{{ route('form-entries.archive') }}" method="POST" x-data="{ archiving: false }"
+                            @submit="if(archiving) { $event.preventDefault(); return false; } archiving = true; document.body.classList.add('cursor-wait');">
+                            @csrf
+                            <input type="hidden" name="entry_ids[]" value="{{ $formEntry->id }}">
+                            <input type="hidden" name="target_year" value="{{ $formEntry->target_year ?? $formEntry->entry_date?->format('Y') }}">
+                            <button type="submit" :disabled="archiving"
+                                :class="archiving ? 'opacity-60 cursor-wait pointer-events-none' : ''"
+                                class="inline-flex items-center px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-amber-300 border border-slate-700 text-xs font-bold rounded-lg shadow-sm transition gap-1.5 cursor-pointer"
+                                title="{{ __('Bu formu hedef yılı arşiv klasörüne taşıyıp düzenlemeye kilitler') }}">
+                                <svg x-show="archiving" style="display: none;" class="animate-spin w-3.5 h-3.5 text-amber-300" fill="none" viewBox="0 0 24 24">
+                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                                <span x-text="archiving ? '{{ __('Arşivleniyor...') }}' : '📦 {{ __('Arşivle') }}'">📦 {{ __('Arşivle') }}</span>
+                            </button>
+                        </form>
+                    @endif
+                @endif
+
                 @if((!empty($isSelf) && $isSelf) || !empty($isSuperAdmin) || app(\App\Services\PermissionS::class)->hasPermission(Auth::user(), 'exports.manage'))
                     <button type="button"
-                        onclick="if(this.dataset.clicked) return; this.dataset.clicked = 'true'; this.classList.add('btn-loading'); document.body.classList.add('cursor-wait'); let origHtml = this.innerHTML; this.innerHTML = '<svg class=\'animate-spin w-4 h-4 mr-1.5 inline-block text-white\' fill=\'none\' viewBox=\'0 0 24 24\'><circle class=\'opacity-25\' cx=\'12\' cy=\'12\' r=\'10\' stroke=\'currentColor\' stroke-width=\'4\'></circle><path class=\'opacity-75\' fill=\'currentColor\' d=\'M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z\'></path></svg> <span>İndiriliyor...</span>'; if(document.getElementById('exportExcelBtn')) document.getElementById('exportExcelBtn').click(); setTimeout(() => { this.innerHTML = origHtml; this.classList.remove('btn-loading'); document.body.classList.remove('cursor-wait'); delete this.dataset.clicked; }, 3500);"
+                        onclick="if(window.downloadFormEntryExcel) window.downloadFormEntryExcel(this);"
                         class="inline-flex items-center px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold uppercase tracking-widest rounded-lg shadow-sm transition cursor-pointer gap-1.5"
                         title="{{ __('Excel Olarak İndir') }}">
                         <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -213,6 +282,76 @@
     <div class="py-6 sm:py-10">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
 
+            @if($formEntry->isArchived())
+                <div class="mb-6 bg-amber-50 border border-amber-300 rounded-2xl p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="space-y-1">
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <span class="px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase bg-slate-900 text-amber-300">
+                                📦 {{ __('ARŞİVLENDİ') }} ({{ $formEntry->target_year ?? $formEntry->entry_date?->format('Y') }})
+                            </span>
+                            <span class="text-xs font-semibold text-amber-900">
+                                {{ $formEntry->archived_at ? $formEntry->archived_at->format('d.m.Y H:i') : '' }}
+                                @if($formEntry->archivedBy)
+                                    &bull; {{ __('Arşivleyen:') }} {{ $formEntry->archivedBy->name }}
+                                @endif
+                            </span>
+                        </div>
+                        <p class="text-xs text-amber-900/90">
+                            {{ __('Bu kayıt arşiv klasörüne alınmıştır. Arşivden çıkarılana kadar düzenleme, onaya gönderme, onay/red, geri alma, revizyon ve silme işlemleri kilitlidir.') }}
+                        </p>
+                    </div>
+                </div>
+            @endif
+
+            @if($formEntry->isMasterMerge())
+                @php
+                    $mmMeta = is_array($formEntry->master_merge_meta) ? $formEntry->master_merge_meta : [];
+                    $mmCount = $mmMeta['source_count'] ?? (isset($mmMeta['source_entry_ids']) && is_array($mmMeta['source_entry_ids']) ? count($mmMeta['source_entry_ids']) : 0);
+                    $mmStatuses = isset($mmMeta['included_statuses']) && is_array($mmMeta['included_statuses']) ? $mmMeta['included_statuses'] : [];
+                    $mmStatusLabels = collect($mmStatuses)->map(fn($s) => \App\Services\FormMasterMergeS::STATUS_LABELS[$s] ?? $s)->implode(', ');
+                @endphp
+                <div class="mb-6 bg-gradient-to-r from-indigo-900 via-slate-900 to-indigo-950 text-white rounded-2xl p-5 shadow-lg border border-indigo-700/50">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div class="space-y-1">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="px-2.5 py-0.5 rounded-full text-[11px] font-black uppercase tracking-wider bg-indigo-400 text-slate-950">
+                                    🔗 {{ __('HİBRİT ANA VERİ FORMU') }}
+                                </span>
+                                <span class="text-xs text-indigo-200">
+                                    {{ $mmCount }} {{ __('Kaynak Form') }} &bull; {{ count($entryRowsData) }} {{ __('Satır') }}
+                                    @if($mmStatusLabels)
+                                        &bull; {{ __('Kapsam:') }} {{ $mmStatusLabels }}
+                                    @endif
+                                </span>
+                                <span class="px-2 py-0.5 rounded-md text-[10px] font-bold {{ $formEntry->hasStatusTag() ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40' : 'bg-slate-700 text-slate-300' }}">
+                                    {{ $formEntry->hasStatusTag() ? __('Durum Etiketi: Açık') : __('Durum Etiketi: Kapalı') }}
+                                </span>
+                            </div>
+                            <h3 class="text-base sm:text-lg font-extrabold text-white">
+                                {{ $formEntry->formatted_title }}
+                            </h3>
+                            <p class="text-xs text-indigo-200/90">
+                                {{ __('Bağımsız ana veri kopyasıdır. Kaynak kullanıcı formlarını etkilemez; Dashboard, KPI ve Rapor toplamlarında mükerrer sayılmaz.') }}
+                            </p>
+                        </div>
+                        @if(!$formEntry->isArchived() && !empty($canMasterMerge))
+                            <a href="{{ route('form-entries.edit', $formEntry) }}"
+                                x-data="{ going: false }"
+                                @pageshow.window="going = false"
+                                @click="if(going) { $event.preventDefault(); return false; } going = true;"
+                                :class="going ? 'opacity-60 pointer-events-none cursor-not-allowed' : ''"
+                                class="inline-flex items-center gap-1.5 px-4 py-2 bg-white text-indigo-900 hover:bg-indigo-50 text-xs font-black rounded-xl shadow-xs shrink-0 transition select-none">
+                                <svg x-show="going" style="display: none;" class="animate-spin h-3.5 w-3.5 text-indigo-900" fill="none" viewBox="0 0 24 24">
+                                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                </svg>
+                                <span x-text="going ? '{{ __('Yönlendiriliyor...') }}' : '✏️ {{ __('Ana Veri Formunu Düzenle') }}'">✏️ {{ __('Ana Veri Formunu Düzenle') }}</span>
+                            </a>
+                        @endif
+                    </div>
+                </div>
+            @endif
+
             @if($formEntry->is_consolidated)
                 <div
                     class="mb-6 bg-gradient-to-r from-indigo-900 via-indigo-800 to-slate-900 text-white rounded-2xl p-5 shadow-lg border border-indigo-700/50">
@@ -224,7 +363,7 @@
                                     🌟 Birleştirilmiş Konsolide Form
                                 </span>
                                 <span class="text-xs text-indigo-200">Toplam {{ $formEntry->children->count() }} Parça
-                                    &bull; {{ $formEntry->rows->count() }} Satır</span>
+                                    &bull; {{ count($entryRowsData) }} Satır</span>
                             </div>
                             <h3 class="text-base sm:text-lg font-extrabold text-white">
                                 {{ $formEntry->title }}
@@ -814,7 +953,11 @@
 
                 $user = Auth::user();
                 $canEdit = false;
-                if ($formEntry->status === 'approved') {
+                if ($formEntry->isArchived()) {
+                    $canEdit = false;
+                } elseif ($formEntry->isMasterMerge()) {
+                    $canEdit = !empty($canMasterMerge);
+                } elseif ($formEntry->status === 'approved') {
                     $canEdit = $isSuperAdmin;
                 } else {
                     $canEdit = ($formEntry->user_id === $user->id) || (!empty($canApprove) && $canApprove) || $isSuperAdmin;
@@ -1154,13 +1297,27 @@
                         'row_count' => $v->row_count,
                         'summary' => $v->summary,
                         'user_name' => $v->user?->name ?? 'Kullanıcı',
-                        'rows_data' => $v->rows_data,
+                        'rows_data' => null,
+                        'rows_loaded' => false,
                     ];
                 })->values();
+
+                $showSourceStatusTag = $formEntry->isMasterMerge() && $formEntry->hasStatusTag();
+
+                $showBootstrapData = [
+                    'fields' => $fieldsToRender,
+                    'showTotals' => (bool) $formEntry->template->show_row_totals,
+                    'versions' => $versionsData,
+                    'rows' => $entryRowsData,
+                    'templateId' => (int) ($formEntry->form_template_id ?? $formEntry->template->id),
+                    'versionsDataUrl' => route('form-entries.versions-data', $formEntry),
+                ];
             @endphp
 
+            <script type="application/json" id="form-show-bootstrap-data">@json($showBootstrapData, JSON_HEX_TAG | JSON_UNESCAPED_UNICODE)</script>
+
             <!-- Veri Tablosu -->
-            <div x-data="formShowApp({!! htmlspecialchars(json_encode($fieldsToRender), ENT_QUOTES, 'UTF-8') !!}, {{ $formEntry->template->show_row_totals ? 'true' : 'false' }}, {!! htmlspecialchars(json_encode($versionsData), ENT_QUOTES, 'UTF-8') !!}, {{ $formEntry->form_template_id ?? $formEntry->template->id }})"
+            <div x-data="formShowApp()"
                 @keydown.window.escape="if(isFullscreen) toggleFullscreen()"
                 :class="isFullscreen ? 'fixed inset-0 z-[999999] bg-white flex flex-col w-screen h-screen overflow-hidden m-0 p-0 rounded-none shadow-none ring-0' : 'bg-white shadow-xl sm:rounded-xl overflow-hidden ring-1 ring-black/5 mb-8'"
                 :style="isFullscreen ? 'position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: 100vw !important; height: 100vh !important; z-index: 9999999 !important; margin: 0 !important; padding: 0 !important;' : ''">
@@ -1356,6 +1513,17 @@
                                 <span
                                     class="bg-amber-200 text-amber-900 px-2 py-0.5 rounded text-[10px] font-mono font-bold border border-amber-300"
                                     x-text="getSelectedVersionsSummary()"></span>
+                                <span x-show="versionsLoading" x-cloak
+                                    class="inline-flex items-center gap-1 bg-white/90 text-amber-800 px-2 py-0.5 rounded text-[10px] font-bold border border-amber-300">
+                                    <svg class="w-3 h-3 animate-spin text-amber-600" fill="none" viewBox="0 0 24 24">
+                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                                    </svg>
+                                    <span>Sürüm verileri yükleniyor...</span>
+                                </span>
+                                <span x-show="versionsLoadError" x-cloak
+                                    class="bg-rose-100 text-rose-800 px-2 py-0.5 rounded text-[10px] font-bold border border-rose-300"
+                                    x-text="versionsLoadError"></span>
                             </h4>
                             <p class="text-[11px] text-amber-800 mt-0.5">
                                 Seçilen sürümler arasında farklı değer içeren hücreler turuncu vurgulanmıştır. Detaylı
@@ -1482,6 +1650,10 @@
                                 <th
                                     class="w-12 px-4 py-3 text-center text-xs font-medium text-white uppercase tracking-wider bg-gray-800 sticky left-0 z-30 border-r border-gray-700 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.3)]">
                                     #</th>
+                                @if($showSourceStatusTag)
+                                    <th class="px-3 py-3 text-left text-[10px] sm:text-xs font-medium text-indigo-200 uppercase tracking-wider bg-gray-800 whitespace-nowrap border-r border-gray-700">
+                                        {{ __('KAYNAK DURUM') }}</th>
+                                @endif
 
                                 <template x-for="field in fields" :key="field.id">
                                     <th :id="'show-th-field-' + field.id" :style="getColumnStickyStyle(field.id)"
@@ -1717,7 +1889,7 @@
                                                                         class="flex items-center space-x-2 p-1 hover:bg-gray-50 rounded cursor-pointer">
                                                                         <input type="checkbox" :value="val"
                                                                             x-model="filters[field.id]"
-                                                                            @change="calculateTotals()"
+                                                                            @change="refreshFilteredRows(true); calculateTotals()"
                                                                             class="rounded border-gray-300 text-indigo-600 shadow-sm focus:border-indigo-300 focus:ring focus:ring-indigo-200 focus:ring-opacity-50">
                                                                         <span class="text-xs text-gray-700 truncate"
                                                                             x-text="val === '' ? '(Boş)' : val"
@@ -1739,7 +1911,7 @@
                         </thead>
 
                         <tbody class="bg-white divide-y divide-gray-200">
-                            <template x-for="(row, originalRowIndex) in visibleRows()" :key="row.id">
+                            <template x-for="(row, originalRowIndex) in displayedRows()" :key="row.id">
                                 <tr class="hover:bg-indigo-50 transition-colors group"
                                     :class="isRowNew(row._origIndex ?? originalRowIndex) ? 'bg-emerald-50/40' : ''">
                                     <td
@@ -1752,6 +1924,18 @@
                                             </template>
                                         </div>
                                     </td>
+                                    @if($showSourceStatusTag)
+                                        <td class="px-3 py-2 whitespace-nowrap border-r border-gray-200 bg-slate-50/70">
+                                            <div class="flex flex-col gap-0.5">
+                                                <span class="inline-flex items-center px-2 py-0.5 rounded border text-[10px] font-bold w-fit"
+                                                    :class="getSourceStatusClass(row.source_status)"
+                                                    x-text="getSourceStatusLabel(row.source_status)"></span>
+                                                <span class="text-[10px] text-slate-500 truncate max-w-[140px]"
+                                                    x-text="row.source_user_name || ''"
+                                                    :title="row.source_user_name || ''"></span>
+                                            </div>
+                                        </td>
+                                    @endif
                                     <template x-for="field in fields" :key="field.id">
                                         <td :style="getColumnStickyStyle(field.id)" :class="[
                                                 getColumnStickyClass(field.id, 'td'),
@@ -1833,6 +2017,9 @@
                                 <tr class="bg-indigo-50/50">
                                     <td class="sticky left-0 z-10 bg-indigo-50 px-4 py-3 font-bold text-right text-indigo-800 text-[11px] uppercase border-b border-indigo-100 border-r border-indigo-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]"
                                         colspan="1">Görünen Toplam:</td>
+                                    @if($showSourceStatusTag)
+                                        <td class="border-b border-indigo-100 border-r border-indigo-200 bg-indigo-50/40"></td>
+                                    @endif
                                     <template x-for="field in fields" :key="'filtered-'+field.id">
                                         <td :style="getColumnStickyStyle(field.id)"
                                             :class="getColumnStickyClass(field.id, 'tfoot-sub')"
@@ -1846,6 +2033,9 @@
                                 <tr>
                                     <td class="sticky left-0 z-10 bg-gray-100 px-4 py-3 font-bold text-right text-gray-500 text-[10px] uppercase border-r border-gray-200 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.06)]"
                                         colspan="1">Genel Toplam (Tümü):</td>
+                                    @if($showSourceStatusTag)
+                                        <td class="border-r border-gray-200 bg-gray-100"></td>
+                                    @endif
                                     <template x-for="field in fields" :key="'all-'+field.id">
                                         <td :style="getColumnStickyStyle(field.id)"
                                             :class="getColumnStickyClass(field.id, 'tfoot-total')"
@@ -1859,6 +2049,26 @@
                             </tfoot>
                         </template>
                     </table>
+                </div>
+
+                <!-- Kademeli Satır Yükleme Çubuğu -->
+                <div x-show="filteredRowsCache.length > displayLimit" x-cloak
+                    class="px-4 py-2.5 bg-slate-50 border-t border-gray-200 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+                    <span class="text-slate-600 font-medium">
+                        İlk <strong class="text-slate-900" x-text="Math.min(displayLimit, filteredRowsCache.length)"></strong> /
+                        <strong class="text-slate-900" x-text="filteredRowsCache.length"></strong> satır gösteriliyor
+                        <span class="text-slate-400 hidden sm:inline">(Aşağı kaydırdıkça otomatik yüklenir; toplamlar tüm satırları kapsar)</span>
+                    </span>
+                    <div class="flex items-center gap-2">
+                        <button type="button" @click="showMoreRows(100)"
+                            class="px-3 py-1 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg font-bold transition cursor-pointer shadow-2xs">
+                            +100 Satır Daha Göster
+                        </button>
+                        <button type="button" @click="showAllRows()"
+                            class="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold transition cursor-pointer shadow-2xs">
+                            Tümünü Göster (<span x-text="filteredRowsCache.length"></span>)
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -3110,15 +3320,28 @@
             <!-- AlpineJS Grid Logic for Show -->
             <script>
                 document.addEventListener('alpine:init', () => {
-                    Alpine.data('formShowApp', (fields, showTotals, versions = [], templateId = null) => ({
-                        fields: fields,
-                        showTotals: showTotals,
-                        versions: versions || [],
-                        templateId: templateId || {{ $formEntry->form_template_id ?? $formEntry->template->id }},
+                    Alpine.data('formShowApp', () => {
+                        const bootEl = document.getElementById('form-show-bootstrap-data');
+                        let boot = {};
+                        try {
+                            boot = bootEl ? JSON.parse(bootEl.textContent || '{}') : {};
+                        } catch (e) {
+                            boot = {};
+                        }
+                        const resolvedTemplateId = boot.templateId || {{ $formEntry->form_template_id ?? $formEntry->template->id }};
+
+                        return {
+                        fields: Array.isArray(boot.fields) ? boot.fields : [],
+                        showTotals: !!boot.showTotals,
+                        versions: Array.isArray(boot.versions) ? boot.versions : [],
+                        initialRowsData: Array.isArray(boot.rows) ? boot.rows : [],
+                        templateId: resolvedTemplateId,
+                        versionsDataUrl: boot.versionsDataUrl || '',
+                        versionsLoading: false,
+                        versionsLoadError: null,
                         pinnedColumns: (() => {
                             try {
-                                let tid = templateId || {{ $formEntry->form_template_id ?? $formEntry->template->id }};
-                                let stored = localStorage.getItem(`pinned_columns_template_${tid}`);
+                                let stored = localStorage.getItem(`pinned_columns_template_${resolvedTemplateId}`);
                                 if (stored) {
                                     let parsed = JSON.parse(stored);
                                     if (Array.isArray(parsed)) return { left: parsed.map(Number), right: [] };
@@ -3136,8 +3359,7 @@
                         pinnedRightOffsets: {},
                         hiddenColumns: (() => {
                             try {
-                                let tid = templateId || {{ $formEntry->form_template_id ?? $formEntry->template->id }};
-                                let stored = localStorage.getItem(` hidde n_columns_template_${tid}`);
+                                let stored = localStorage.getItem(`hidden_columns_template_${resolvedTemplateId}`);
                                 if (stored) return JSON.parse(stored).map(Number);
                             } catch (e) { }
                             return [];
@@ -3145,6 +3367,8 @@
                         sortFieldId: null,
                         sortDirection: null, // 'asc' | 'desc' | null
                         rows: [],
+                        filteredRowsCache: [],
+                        displayLimit: 100,
                         totals: {},
                         filteredTotals: {},
                         filters: {},
@@ -3156,6 +3380,26 @@
                         compareMode: false,
                         selectedVersionIds: [],
                         compareMap: {},
+                        getSourceStatusLabel(st) {
+                            const map = {
+                                draft: 'Taslak',
+                                submitted: 'Onay Bekliyor',
+                                approved: 'Onaylandı',
+                                rejected: 'Reddedildi',
+                                manual: 'Manuel'
+                            };
+                            return map[st] || 'Manuel';
+                        },
+                        getSourceStatusClass(st) {
+                            const map = {
+                                draft: 'bg-slate-100 text-slate-700 border-slate-200',
+                                submitted: 'bg-amber-100 text-amber-800 border-amber-200',
+                                approved: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+                                rejected: 'bg-rose-100 text-rose-800 border-rose-200',
+                                manual: 'bg-indigo-100 text-indigo-700 border-indigo-200'
+                            };
+                            return map[st] || 'bg-indigo-100 text-indigo-700 border-indigo-200';
+                        },
 
                         areValuesEqual(v1, v2) {
                             const s1 = (v1 === null || v1 === undefined) ? '' : String(v1).trim();
@@ -3173,7 +3417,46 @@
                             return false;
                         },
 
-                        toggleCompareMode() {
+                        async ensureVersionsLoaded(ids) {
+                            const targetIds = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean);
+                            if (targetIds.length === 0 || !this.versionsDataUrl) return;
+
+                            const missingIds = targetIds.filter(id => {
+                                const v = this.versions.find(item => Number(item.id) === id);
+                                return v && !v.rows_loaded;
+                            });
+                            if (missingIds.length === 0) return;
+
+                            this.versionsLoading = true;
+                            this.versionsLoadError = null;
+                            try {
+                                const sep = this.versionsDataUrl.includes('?') ? '&' : '?';
+                                const resp = await fetch(`${this.versionsDataUrl}${sep}version_ids=${missingIds.join(',')}`, {
+                                    headers: {
+                                        'Accept': 'application/json',
+                                        'X-Requested-With': 'XMLHttpRequest'
+                                    }
+                                });
+                                if (!resp.ok) {
+                                    throw new Error('HTTP ' + resp.status);
+                                }
+                                const data = await resp.json();
+                                const fetched = Array.isArray(data.versions) ? data.versions : [];
+                                fetched.forEach(fv => {
+                                    const target = this.versions.find(item => Number(item.id) === Number(fv.id));
+                                    if (target) {
+                                        target.rows_data = Array.isArray(fv.rows_data) ? fv.rows_data : [];
+                                        target.rows_loaded = true;
+                                    }
+                                });
+                            } catch (err) {
+                                this.versionsLoadError = 'Sürüm verileri yüklenemedi.';
+                            } finally {
+                                this.versionsLoading = false;
+                            }
+                        },
+
+                        async toggleCompareMode() {
                             this.compareMode = !this.compareMode;
                             if (this.compareMode) {
                                 if (this.selectedVersionIds.length === 0 && this.versions.length >= 2) {
@@ -3182,14 +3465,16 @@
                                 } else if (this.selectedVersionIds.length === 0 && this.versions.length === 1) {
                                     this.selectedVersionIds = [this.versions[0].id];
                                 }
+                                await this.ensureVersionsLoaded(this.selectedVersionIds);
                                 this.buildCompareMap();
                             } else {
                                 this.selectedVersionIds = [];
                                 this.compareMap = {};
+                                this.versionsLoadError = null;
                             }
                         },
 
-                        toggleVersion(vId) {
+                        async toggleVersion(vId) {
                             const id = parseInt(vId);
                             const idx = this.selectedVersionIds.indexOf(id);
                             if (idx > -1) {
@@ -3197,11 +3482,13 @@
                             } else {
                                 this.selectedVersionIds.push(id);
                             }
+                            await this.ensureVersionsLoaded(this.selectedVersionIds);
                             this.buildCompareMap();
                         },
 
-                        selectAllVersions() {
+                        async selectAllVersions() {
                             this.selectedVersionIds = this.versions.map(v => v.id);
+                            await this.ensureVersionsLoaded(this.selectedVersionIds);
                             this.buildCompareMap();
                         },
 
@@ -3557,10 +3844,16 @@
                         },
 
                         syncScrollFromTable() {
+                            const sc = this.$refs.tableScrollContainer;
+                            if (!sc) return;
+
+                            if (this.displayLimit < this.filteredRowsCache.length && (sc.scrollTop + sc.clientHeight) >= (sc.scrollHeight - 250)) {
+                                this.showMoreRows(100);
+                            }
+
                             if (this._isSyncingScroll) return;
                             const top = this.$refs.topScrollContainer;
-                            const sc = this.$refs.tableScrollContainer;
-                            if (!top || !sc) return;
+                            if (!top) return;
                             this._isSyncingScroll = true;
                             top.scrollLeft = sc.scrollLeft;
                             requestAnimationFrame(() => { this._isSyncingScroll = false; });
@@ -3658,6 +3951,7 @@
                         applySort() {
                             if (!this.sortDirection || !this.sortFieldId) {
                                 this.rows.sort((a, b) => (a._origIndex ?? 0) - (b._origIndex ?? 0));
+                                this.refreshFilteredRows(true);
                                 this.calculateTotals();
                                 return;
                             }
@@ -3690,6 +3984,7 @@
                                 }
                             });
 
+                            this.refreshFilteredRows(true);
                             this.calculateTotals();
                         },
 
@@ -3697,26 +3992,23 @@
                             this.sortFieldId = null;
                             this.sortDirection = null;
                             this.rows.sort((a, b) => (a._origIndex ?? 0) - (b._origIndex ?? 0));
+                            this.refreshFilteredRows(true);
                             this.calculateTotals();
                         },
 
                         init() {
-                            // Blade'den gelen verileri JSON objesine aktarma
-                            let existingRows = {!! json_encode($formEntry->rows->map(function ($row) {
-    $values = [];
-    foreach ($row->values as $val) {
-        $values[$val->form_field_id] = $val->value;
-    }
-    return ['id' => $row->id, 'values' => (object) $values];
-})) !!};
+                            // Tek kaynak JSON script üzerinden satırları al (tekrar serialize maliyetini önle)
+                            let existingRows = Array.isArray(this.initialRowsData) ? this.initialRowsData : [];
                             existingRows.forEach((r, idx) => { r._origIndex = idx; });
                             this.rows = existingRows;
+                            this.initialRowsData = [];
 
                             this.fields.forEach(f => {
                                 this.filters[f.id] = [];
                                 this.uniqueValues[f.id] = [];
                             });
 
+                            this.refreshFilteredRows(true);
                             this.calculateTotals();
                             this.updatePinnedOffsets();
                             this.updateTableScrollMetrics();
@@ -3750,26 +4042,57 @@
                         selectAllFilters(fieldId) {
                             this.calcUniqueValues(fieldId);
                             this.filters[fieldId] = [...this.uniqueValues[fieldId]];
+                            this.refreshFilteredRows(true);
                             this.calculateTotals();
                         },
 
                         clearFilter(fieldId) {
                             this.filters[fieldId] = [];
+                            this.refreshFilteredRows(true);
                             this.calculateTotals();
                         },
 
-                        visibleRows() {
-                            return this.rows.filter(row => {
-                                for (const fieldId in this.filters) {
-                                    if (this.filters[fieldId] && this.filters[fieldId].length > 0) {
-                                        let val = String(row.values[fieldId] || '').trim();
+                        refreshFilteredRows(resetLimit = false) {
+                            const activeFieldIds = Object.keys(this.filters).filter(
+                                fid => Array.isArray(this.filters[fid]) && this.filters[fid].length > 0
+                            );
+
+                            if (activeFieldIds.length === 0) {
+                                this.filteredRowsCache = this.rows;
+                            } else {
+                                this.filteredRowsCache = this.rows.filter(row => {
+                                    for (let i = 0; i < activeFieldIds.length; i++) {
+                                        const fieldId = activeFieldIds[i];
+                                        const val = String((row.values && row.values[fieldId]) || '').trim();
                                         if (!this.filters[fieldId].includes(val)) {
                                             return false;
                                         }
                                     }
-                                }
-                                return true;
-                            });
+                                    return true;
+                                });
+                            }
+
+                            if (resetLimit) {
+                                this.displayLimit = 100;
+                            }
+                        },
+
+                        visibleRows() {
+                            return this.filteredRowsCache;
+                        },
+
+                        displayedRows() {
+                            return this.filteredRowsCache.slice(0, this.displayLimit);
+                        },
+
+                        showMoreRows(step = 100) {
+                            if (this.displayLimit < this.filteredRowsCache.length) {
+                                this.displayLimit = Math.min(this.displayLimit + step, this.filteredRowsCache.length);
+                            }
+                        },
+
+                        showAllRows() {
+                            this.displayLimit = this.filteredRowsCache.length;
                         },
 
                         calculateTotals() {
@@ -3867,11 +4190,82 @@
                             if (isNaN(fVal)) return '0,00';
                             return fVal.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
                         }
-                    }));
+                    };
+                    });
 
                     window.addEventListener('pageshow', () => {
                         document.body.classList.remove('cursor-wait');
                     });
+
+                    window.downloadFormEntryExcel = async function (btn) {
+                        if (!btn || btn.dataset.clicked === 'true') return;
+                        btn.dataset.clicked = 'true';
+                        btn.disabled = true;
+                        btn.classList.add('btn-loading');
+                        document.body.classList.add('cursor-wait');
+
+                        const origHtml = btn.innerHTML;
+                        btn.innerHTML = '<svg class="animate-spin w-4 h-4 mr-1.5 inline-block text-white" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> <span>İndiriliyor...</span>';
+
+                        const controller = new AbortController();
+                        const timeoutId = setTimeout(() => controller.abort(), 60000);
+
+                        try {
+                            const form = document.getElementById('exportForm');
+                            let targetUrl = form ? form.getAttribute('action') : @json(route('form-entries.export', $formEntry));
+                            if (form) {
+                                const params = new URLSearchParams();
+                                form.querySelectorAll('input[name]').forEach(inp => {
+                                    if (inp.name) params.append(inp.name, inp.value || '');
+                                });
+                                const qs = params.toString();
+                                if (qs) {
+                                    targetUrl += (targetUrl.includes('?') ? '&' : '?') + qs;
+                                }
+                            }
+
+                            const resp = await fetch(targetUrl, {
+                                method: 'GET',
+                                credentials: 'same-origin',
+                                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                signal: controller.signal
+                            });
+
+                            if (!resp.ok) {
+                                throw new Error('HTTP ' + resp.status);
+                            }
+
+                            const disp = resp.headers.get('Content-Disposition') || '';
+                            let fileName = 'Form_{{ $formEntry->id }}.xlsx';
+                            const utfMatch = disp.match(/filename\*=UTF-8''([^;]+)/i);
+                            const asciiMatch = disp.match(/filename="?([^";]+)"?/i);
+                            if (utfMatch && utfMatch[1]) {
+                                fileName = decodeURIComponent(utfMatch[1].trim());
+                            } else if (asciiMatch && asciiMatch[1]) {
+                                fileName = asciiMatch[1].trim();
+                            }
+
+                            const blob = await resp.blob();
+                            const objUrl = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = objUrl;
+                            a.download = fileName;
+                            a.style.display = 'none';
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+                        } catch (err) {
+                            alert('Excel dosyası indirilemedi. Lütfen tekrar deneyiniz.');
+                        } finally {
+                            clearTimeout(timeoutId);
+                            btn.innerHTML = origHtml;
+                            btn.disabled = false;
+                            btn.classList.remove('btn-loading');
+                            document.body.classList.remove('cursor-wait');
+                            delete btn.dataset.clicked;
+                        }
+                    };
                 });
             </script>
 </x-app-layout>

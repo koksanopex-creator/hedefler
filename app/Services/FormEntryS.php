@@ -11,13 +11,35 @@ use Illuminate\Support\Facades\DB;
 
 class FormEntryS
 {
+    private static ?int $cachedMaxPacketBytes = null;
+
+    /**
+     * MySQL sunucusunun max_allowed_packet değerini (byte cinsinden) önbellekli çözer.
+     */
+    private function resolveMaxAllowedPacketBytes(): int
+    {
+        if (self::$cachedMaxPacketBytes !== null) {
+            return self::$cachedMaxPacketBytes;
+        }
+
+        try {
+            $row = DB::selectOne("SHOW VARIABLES LIKE 'max_allowed_packet'");
+            $val = isset($row->Value) ? (int) $row->Value : 0;
+            self::$cachedMaxPacketBytes = $val > 0 ? $val : 1048576;
+        } catch (\Throwable $e) {
+            self::$cachedMaxPacketBytes = 1048576;
+        }
+
+        return self::$cachedMaxPacketBytes;
+    }
+
     /**
      * Veri girişini veya güncellemesini gerçekleştirir
      */
     public function saveEntry(FormTemplateM $template, UserM $user, string $entryDate, array $rowsData, string $status = 'draft', ?FormEntryM $existingEntry = null, ?string $partitionValue = null): FormEntryM
     {
         return DB::transaction(function () use ($template, $user, $entryDate, $rowsData, $status, $existingEntry, $partitionValue) {
-            
+
             // Mevcut bir kayıt varsa onu kullan, yoksa yeni oluştur
             $entry = $existingEntry;
             if (!$entry) {
@@ -57,7 +79,10 @@ class FormEntryS
                     $entry->submitted_at = null;
                 }
             }
-            
+
+            $template->loadMissing('fields');
+            $entry->target_year = app(FormArchiveS::class)->resolveTargetYearFromRows($template, $rowsData, $entryDate);
+
             $entry->save();
 
             // Güvenlik Doğrulaması & Otomatik Satışçı Ataması: filter_by_user_group alanları
@@ -70,12 +95,19 @@ class FormEntryS
                 if (!$userScope['is_admin']) {
                     $allowedNames = array_values(array_filter(array_map('trim', $userScope['allowed_user_names'] ?? [])));
                     $singleAllowedName = count($allowedNames) === 1 ? $allowedNames[0] : null;
-                    $allowedNamesLower = array_map(fn($n) => mb_strtolower($n, 'UTF-8'), $allowedNames);
+                    $allowedNamesNormMap = [];
+                    foreach ($allowedNames as $n) {
+                        $nNorm = $this->normalizeCompareValue($n);
+                        if ($nNorm !== '') {
+                            $allowedNamesNormMap[$nNorm] = true;
+                        }
+                    }
 
                     $checkRowNum = 0;
                     foreach ($rowsData as $rowKey => $rowData) {
                         $checkRowNum++;
-                        if (empty(array_filter($rowData))) continue;
+                        if (empty(array_filter($rowData)))
+                            continue;
 
                         foreach ($restrictedFields as $field) {
                             // Yetki kapsamı sadece kullanıcının kendisi ise, hücrede ne yazarsa yazsın kendi adını otomatik ata
@@ -85,16 +117,9 @@ class FormEntryS
                             }
 
                             $val = $rowData[$field->id] ?? null;
-                            if (!empty($val)) {
-                                $valLower = mb_strtolower(trim($val), 'UTF-8');
-                                $isPermitted = false;
-                                foreach ($allowedNamesLower as $allowed) {
-                                    if ($valLower === $allowed || str_contains($valLower, $allowed) || str_contains($allowed, $valLower)) {
-                                        $isPermitted = true;
-                                        break;
-                                    }
-                                }
-                                if (!$isPermitted) {
+                            if ($val !== null && trim((string) $val) !== '') {
+                                $valNorm = $this->normalizeCompareValue((string) $val);
+                                if (empty($allowedNamesNormMap[$valNorm])) {
                                     throw new \Exception("Yetkisiz veri girişi (Satır {$checkRowNum}): '{$field->label}' alanında '{$val}' seçme yetkiniz bulunmamaktadır.");
                                 }
                             }
@@ -103,28 +128,56 @@ class FormEntryS
                 }
             }
 
-            // Mevcut satırları temizle ve baştan yaz
+            // Mevcut satırları temizle ve bellek üzerinde toplu (bulk) insert için hazırla
             $entry->rows()->delete();
 
             $fieldTypes = $template->fields->pluck('type', 'id');
             $partitionFieldId = $template->partition_field_id;
 
+            // Koşul haritalarını satır döngüsü dışında tek seferde hazırla (pasif alan hayalet verisini temizlemek için)
+            $disabledConditionMap = [];
+            $requiredConditionMap = [];
+            foreach ($template->fields as $fItem) {
+                $fId = (int) $fItem->id;
+                if (!empty($fItem->disabled_condition_value)) {
+                    $condKeys = array_filter(array_map(
+                        fn($s) => $this->normalizeCompareValue((string) $s),
+                        explode(',', (string) $fItem->disabled_condition_value)
+                    ), fn($s) => $s !== '');
+                    if (!empty($condKeys)) {
+                        $disabledConditionMap[$fId] = array_flip($condKeys);
+                    }
+                }
+                if (!empty($fItem->condition_value)) {
+                    $reqKeys = array_filter(array_map(
+                        fn($s) => $this->normalizeCompareValue((string) $s),
+                        explode(',', (string) $fItem->condition_value)
+                    ), fn($s) => $s !== '');
+                    if (!empty($reqKeys)) {
+                        $requiredConditionMap[$fId] = array_flip($reqKeys);
+                    }
+                }
+            }
+
             // Otomatik veya varsayılan doldurulan alanlar (kullanıcının girdiği asıl veri sayılmayanlar)
             $nonUserDataFieldIds = $template->fields
                 ->filter(fn($f) => in_array($f->type, ['auto_user', 'year']) || (!empty($partitionValue) && $partitionFieldId && $f->id == $partitionFieldId))
                 ->pluck('id')
-                ->map(fn($id) => (int)$id)
+                ->map(fn($id) => (int) $id)
                 ->toArray();
 
             $rowOrder = 0;
+            $preparedRows = [];
+            $snapshotRows = [];
+
             foreach ($rowsData as $rowData) {
                 // Eğer satırda otomatik/bölüm alanları haricinde girilmiş hiçbir gerçek veri yoksa bu boş şablon satırını atla
                 $hasRealUserInput = false;
                 foreach ($rowData as $fieldId => $fVal) {
-                    if (in_array((int)$fieldId, $nonUserDataFieldIds)) {
+                    if (in_array((int) $fieldId, $nonUserDataFieldIds)) {
                         continue;
                     }
-                    if ($fVal !== null && $fVal !== '' && trim((string)$fVal) !== '') {
+                    if ($fVal !== null && $fVal !== '' && trim((string) $fVal) !== '') {
                         $hasRealUserInput = true;
                         break;
                     }
@@ -139,41 +192,96 @@ class FormEntryS
                     $rowData[$partitionFieldId] = $partitionValue;
                 }
 
-                $row = $entry->rows()->create(['row_order' => $rowOrder++]);
+                // Pasif veya koşullu pasif alanlarda kalan eski ("hayalet") verileri temizle
+                foreach ($template->fields as $tField) {
+                    $tfId = (int) $tField->id;
+                    if ($this->isFieldDisabledForRow(
+                        $tField,
+                        $rowData,
+                        $partitionValue,
+                        $partitionFieldId,
+                        $disabledConditionMap[$tfId] ?? null,
+                        $requiredConditionMap[$tfId] ?? null
+                    )) {
+                        $rowData[$tfId] = '';
+                    }
+                }
 
+                $normalizedValues = [];
                 foreach ($rowData as $fieldId => $value) {
-                    // Sayısal alansa ve binlik formatı varsa temizle
-                    if (isset($fieldTypes[$fieldId]) && $fieldTypes[$fieldId] === 'number' && is_string($value) && $value !== '') {
+                    $fType = $fieldTypes[$fieldId] ?? null;
+                    if ($fType === 'number' && is_string($value) && $value !== '') {
                         $trimmed = trim($value);
-                        if (str_contains($trimmed, ',')) {
-                            $value = str_replace(',', '.', str_replace('.', '', $trimmed));
-                        } elseif (str_contains($trimmed, '.')) {
-                            $parts = explode('.', $trimmed);
-                            if (!(count($parts) === 2 && strlen($parts[1]) <= 2)) {
-                                $value = str_replace('.', '', $trimmed);
-                            }
+                        if ($trimmed === '-') {
+                            $value = '';
+                        } elseif (($normNum = $this->normalizeNumericString($trimmed)) !== null) {
+                            $value = $normNum;
+                        }
+                    } elseif ($fType === 'date' && is_string($value) && trim($value) !== '') {
+                        if (($normDate = $this->normalizeDateValue($value)) !== null) {
+                            $value = $normDate;
                         }
                     }
 
-                    $row->values()->create([
-                        'form_field_id' => $fieldId,
-                        'value' => is_array($value) ? json_encode($value) : $value
-                    ]);
+                    $normalizedValues[(int) $fieldId] = is_array($value) ? json_encode($value) : $value;
                 }
+
+                $currentOrder = $rowOrder++;
+                $preparedRows[] = [
+                    'row_order' => $currentOrder,
+                    'values' => $normalizedValues,
+                ];
+                $snapshotRows[] = [
+                    'row_order' => $currentOrder,
+                    'values' => $normalizedValues,
+                ];
             }
 
-            // Satırları ve değerleri yeni halinden JSON snapshot formatında derle
-            $entry->load('rows.values');
-            $snapshotRows = [];
-            foreach ($entry->rows as $r) {
-                $vals = [];
-                foreach ($r->values as $v) {
-                    $vals[(int) $v->form_field_id] = $v->value;
+            if (!empty($preparedRows)) {
+                $now = now();
+                $rowInsertRecords = [];
+                foreach ($preparedRows as $pRow) {
+                    $rowInsertRecords[] = [
+                        'form_entry_id' => $entry->id,
+                        'row_order' => $pRow['row_order'],
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
                 }
-                $snapshotRows[] = [
-                    'row_order' => $r->row_order,
-                    'values' => $vals
-                ];
+
+                foreach (array_chunk($rowInsertRecords, 500) as $rowChunk) {
+                    DB::table('form_entry_rows')->insert($rowChunk);
+                }
+
+                $rowIdByOrder = DB::table('form_entry_rows')
+                    ->where('form_entry_id', $entry->id)
+                    ->orderBy('row_order')
+                    ->pluck('id', 'row_order')
+                    ->all();
+
+                $valueBatch = [];
+                foreach ($preparedRows as $pRow) {
+                    $rowId = $rowIdByOrder[$pRow['row_order']] ?? null;
+                    if (!$rowId) {
+                        continue;
+                    }
+                    foreach ($pRow['values'] as $fieldId => $storedVal) {
+                        $valueBatch[] = [
+                            'form_entry_row_id' => (int) $rowId,
+                            'form_field_id' => (int) $fieldId,
+                            'value' => $storedVal,
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ];
+                        if (count($valueBatch) >= 500) {
+                            DB::table('form_entry_values')->insert($valueBatch);
+                            $valueBatch = [];
+                        }
+                    }
+                }
+                if (!empty($valueBatch)) {
+                    DB::table('form_entry_values')->insert($valueBatch);
+                }
             }
 
             if (!empty($snapshotRows)) {
@@ -198,11 +306,19 @@ class FormEntryS
             ->orderBy('version_number', 'desc')
             ->first();
 
-        $newJson = json_encode($snapshotRows);
+        $newJson = json_encode($snapshotRows, JSON_UNESCAPED_UNICODE);
+        if ($newJson === false) {
+            $newJson = '';
+        }
+
+        $safePacketBytes = max(262144, (int) floor($this->resolveMaxAllowedPacketBytes() * 0.65));
+        $isPayloadOversized = ($newJson === '') || (strlen($newJson) > $safePacketBytes);
 
         // Eğer son versiyon varsa ve satır sayısı + içeriği tamamen aynıysa gereksiz mükerrer versiyon oluşturma
-        if ($lastVersion) {
-            $lastJson = is_array($lastVersion->rows_data) ? json_encode($lastVersion->rows_data) : $lastVersion->rows_data;
+        if ($lastVersion && !$isPayloadOversized) {
+            $lastJson = is_array($lastVersion->rows_data)
+                ? json_encode($lastVersion->rows_data, JSON_UNESCAPED_UNICODE)
+                : (string) $lastVersion->rows_data;
             if ($lastJson === $newJson && $lastVersion->status === $status) {
                 return $lastVersion;
             }
@@ -223,6 +339,9 @@ class FormEntryS
                 $summary .= " (" . abs($diffCount) . " satır silindi)";
             }
         }
+        if ($isPayloadOversized) {
+            $summary .= ' (Yüksek satır hacmi nedeniyle özet sürüm kaydedildi)';
+        }
 
         $newVersion = FormEntryVersionM::create([
             'form_entry_id' => $entry->id,
@@ -231,7 +350,7 @@ class FormEntryS
             'action_type' => $actionType,
             'user_id' => $user->id,
             'row_count' => $rowCount,
-            'rows_data' => $snapshotRows,
+            'rows_data' => $isPayloadOversized ? [] : $snapshotRows,
             'summary' => $summary,
         ]);
 
@@ -255,17 +374,21 @@ class FormEntryS
     public function getVisibleEntriesQuery(UserM $user)
     {
         $permissionS = app(PermissionS::class);
-        $query = FormEntryM::with(['template', 'user']);
+        $query = FormEntryM::with(['template', 'user'])->where('is_master_merge', false);
 
-        if ($permissionS->hasPermission($user, 'form_entries.view_all')) {
-            return $query; // Herkesin verisi
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $permissionS->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if ($isSuperAdmin || $permissionS->hasPermission($user, 'form_entries.view_all')) {
+            return $query; // Herkesin verisi (Ana Veri Formları hariç - özerk /master-forms alanındadır)
         }
 
         if ($permissionS->hasPermission($user, 'form_entries.view_group')) {
             // Yöneticisi olduğu gruplardaki kullanıcıların verileri
             $managedGroupIds = $user->managedGroups()->pluck('groups.id');
             $userIdsInGroups = UserM::whereIn('group_id', $managedGroupIds)->pluck('id')->toArray();
-            
+
             // Kendi verilerini de görebilmeli
             $userIdsInGroups[] = $user->id;
 
@@ -594,12 +717,12 @@ class FormEntryS
         if (empty($rows)) {
             return [
                 $partLabel
-                    ? "[{$partLabel}] Parçası: Onaya gönderilecek kayıtlı veri satırı bulunmamaktadır."
-                    : "Formda onaya gönderilecek kayıtlı veri satırı bulunmamaktadır."
+                ? "[{$partLabel}] Parçası: Onaya gönderilecek kayıtlı veri satırı bulunmamaktadır."
+                : "Formda onaya gönderilecek kayıtlı veri satırı bulunmamaktadır."
             ];
         }
 
-        // Bağlı (cascading) master_data alanları için tip öğelerini tek sorguda önden yükle (N+1 önlemi)
+        // Bağlı (cascading) master_data alanları için tip öğelerini tek hafif sorguda çekip O(1) hash haritaları kur
         $masterTypeIds = $fields->where('type', 'master_data')
             ->pluck('master_data_type_id')
             ->filter()
@@ -608,15 +731,146 @@ class FormEntryS
             ->map(fn($f) => $f->masterDataType?->parent_id)
             ->filter()
             ->unique();
-        $allNeededTypeIds = $masterTypeIds->merge($parentTypeIds)->unique()->values();
+        $allNeededTypeIds = $masterTypeIds->merge($parentTypeIds)->unique()->values()->all();
 
-        $itemsByType = $allNeededTypeIds->isNotEmpty()
-            ? MasterDataItemM::whereIn('type_id', $allNeededTypeIds)
-                ->get(['id', 'type_id', 'parent_id', 'name'])
-                ->groupBy('type_id')
-            : collect();
+        $masterFieldByTypeId = [];
+        foreach ($fields as $fItem) {
+            if (($fItem->type ?? null) === 'master_data' && !empty($fItem->master_data_type_id)) {
+                $masterFieldByTypeId[(int) $fItem->master_data_type_id] = $fItem;
+            }
+        }
+
+        $typeHasItems = [];          // [type_id] => bool
+        $parentLookup = [];          // [type_id][normName] => ['id' => int, 'name' => string]
+        $parentFoldLookup = [];      // [type_id][foldName] => ['id' => int, 'name' => string]
+        $childLookup = [];           // [type_id][parent_id][normName] => true
+        $childFoldLookup = [];       // [type_id][parent_id][foldName] => true
+        $hasChildrenByParent = [];   // [type_id][parent_id] => bool
+
+        if (!empty($allNeededTypeIds)) {
+            $rawMdItems = DB::table('master_data_items')
+                ->whereIn('type_id', $allNeededTypeIds)
+                ->get(['id', 'type_id', 'parent_id', 'name']);
+
+            foreach ($rawMdItems as $mdItem) {
+                $tId = (int) $mdItem->type_id;
+                $pId = $mdItem->parent_id !== null ? (int) $mdItem->parent_id : 0;
+                $nameStr = (string) $mdItem->name;
+                $nameNorm = $this->normalizeCompareValue($nameStr);
+                $nameFold = $this->foldTurkishValue($nameStr);
+
+                $typeHasItems[$tId] = true;
+                if ($nameNorm !== '' && !isset($parentLookup[$tId][$nameNorm])) {
+                    $parentLookup[$tId][$nameNorm] = ['id' => (int) $mdItem->id, 'name' => $nameStr];
+                }
+                if ($nameFold !== '' && !isset($parentFoldLookup[$tId][$nameFold])) {
+                    $parentFoldLookup[$tId][$nameFold] = ['id' => (int) $mdItem->id, 'name' => $nameStr];
+                }
+                if ($pId > 0) {
+                    $hasChildrenByParent[$tId][$pId] = true;
+                    if ($nameNorm !== '') {
+                        $childLookup[$tId][$pId][$nameNorm] = true;
+                    }
+                    if ($nameFold !== '') {
+                        $childFoldLookup[$tId][$pId][$nameFold] = true;
+                    }
+                }
+            }
+        }
 
         $effectivePartitionFieldId = $partitionFieldId ?: $template->partition_field_id;
+        $disabledConditionMap = [];
+        $requiredConditionMap = [];
+        $calcConditionMap = [];
+        $allowedYearsByField = [];
+        $allowedYearsDisplay = [];
+        $allowedSelectByField = [];
+        $allowedUsersByField = [];
+        $allowedUsersFoldByField = [];
+        $hasUserListField = false;
+
+        foreach ($fields as $fItem) {
+            $fId = (int) $fItem->id;
+            $fType = $fItem->type ?? null;
+            if ($fType === 'user_list') {
+                $hasUserListField = true;
+            }
+            if ($fType === 'year') {
+                $years = $this->resolveAllowedYears($fItem);
+                if (!empty($years)) {
+                    $allowedYearsByField[$fId] = array_flip($years);
+                    $allowedYearsDisplay[$fId] = implode(', ', $years);
+                }
+            } elseif ($fType === 'select') {
+                $selectOpts = $this->resolveAllowedSelectOptions($fItem);
+                foreach ($selectOpts as $sOpt) {
+                    $sNorm = $this->normalizeCompareValue($sOpt);
+                    if ($sNorm !== '') {
+                        $allowedSelectByField[$fId][$sNorm] = true;
+                    }
+                }
+            }
+
+            if (!empty($fItem->disabled_condition_value)) {
+                $condKeys = array_filter(array_map(
+                    fn($s) => $this->normalizeCompareValue((string) $s),
+                    explode(',', (string) $fItem->disabled_condition_value)
+                ), fn($s) => $s !== '');
+                if (!empty($condKeys)) {
+                    $disabledConditionMap[$fId] = array_flip($condKeys);
+                }
+            }
+            if (!empty($fItem->condition_value)) {
+                $reqKeys = array_filter(array_map(
+                    fn($s) => $this->normalizeCompareValue((string) $s),
+                    explode(',', (string) $fItem->condition_value)
+                ), fn($s) => $s !== '');
+                if (!empty($reqKeys)) {
+                    $requiredConditionMap[$fId] = array_flip($reqKeys);
+                }
+            }
+            if (!empty($fItem->calc_condition_value)) {
+                $calcKeys = array_filter(array_map(
+                    fn($s) => $this->normalizeCompareValue((string) $s),
+                    explode(',', (string) $fItem->calc_condition_value)
+                ), fn($s) => $s !== '');
+                if (!empty($calcKeys)) {
+                    $calcConditionMap[$fId] = array_flip($calcKeys);
+                }
+            }
+        }
+
+        if ($hasUserListField) {
+            $activeUsers = DB::table('users')
+                ->where('is_active', true)
+                ->get(['id', 'name']);
+
+            foreach ($fields as $fItem) {
+                if (($fItem->type ?? null) !== 'user_list') {
+                    continue;
+                }
+                $fId = (int) $fItem->id;
+                $excludedIds = $this->resolveExcludedUserIds($fItem);
+                $excludedMap = !empty($excludedIds) ? array_flip($excludedIds) : [];
+                $allowedUsersByField[$fId] = [];
+                $allowedUsersFoldByField[$fId] = [];
+
+                foreach ($activeUsers as $u) {
+                    if (isset($excludedMap[(int) $u->id])) {
+                        continue;
+                    }
+                    $uNorm = $this->normalizeCompareValue((string) $u->name);
+                    $uFold = $this->foldTurkishValue((string) $u->name);
+                    if ($uNorm !== '') {
+                        $allowedUsersByField[$fId][$uNorm] = true;
+                    }
+                    if ($uFold !== '') {
+                        $allowedUsersFoldByField[$fId][$uFold] = true;
+                    }
+                }
+            }
+        }
+
         $errors = [];
         $rowCount = count($rows);
         $rowNum = 0;
@@ -640,24 +894,41 @@ class FormEntryS
             }
 
             foreach ($fields as $field) {
-                if ($this->isFieldDisabledForRow($field, $rowValues, $partitionValue, $effectivePartitionFieldId)) {
+                $fId = (int) $field->id;
+                $fType = $field->type ?? null;
+                $preDisabled = $disabledConditionMap[$fId] ?? null;
+                $preRequired = $requiredConditionMap[$fId] ?? null;
+                $preCalc = $calcConditionMap[$fId] ?? null;
+
+                if ($this->isFieldDisabledForRow($field, $rowValues, $partitionValue, $effectivePartitionFieldId, $preDisabled, $preRequired)) {
                     continue;
                 }
 
-                if ($this->isFieldCalculatedForRow($field, $rowValues)) {
+                if ($this->isFieldCalculatedForRow($field, $rowValues, $preCalc)) {
                     continue;
                 }
 
-                $val = $this->resolveRowFieldValue((int) $field->id, $rowValues, $partitionValue, $effectivePartitionFieldId);
+                $val = $this->resolveRowFieldValue($fId, $rowValues, $partitionValue, $effectivePartitionFieldId);
                 $valTrimmed = $val !== null ? trim((string) $val) : '';
 
-                // Bağlı (cascading) master_data tutarlılık kontrolü (Örn: ÜLKE -> ŞEHİR)
-                if (($field->type ?? null) === 'master_data' && !empty($field->master_data_type_id) && $valTrimmed !== '') {
+                // Alan doluysa izin verilen liste / format kontrolü (zorunlu olsun ya da olmasın)
+                if ($fType === 'year' && $valTrimmed !== '' && !empty($allowedYearsByField[$fId])) {
+                    if (!isset($allowedYearsByField[$fId][$valTrimmed])) {
+                        $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında geçersiz yıl ({$valTrimmed}) bulunmaktadır. İzin verilen yıllar: {$allowedYearsDisplay[$fId]}.";
+                        continue;
+                    }
+                } elseif ($fType === 'select' && $valTrimmed !== '' && !empty($allowedSelectByField[$fId])) {
+                    $valNorm = $this->normalizeCompareValue($valTrimmed);
+                    if (!isset($allowedSelectByField[$fId][$valNorm])) {
+                        $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında geçersiz seçenek ({$valTrimmed}) bulunmaktadır.";
+                        continue;
+                    }
+                } elseif ($fType === 'master_data' && !empty($field->master_data_type_id) && $valTrimmed !== '') {
+                    $tId = (int) $field->master_data_type_id;
                     $masterType = $field->masterDataType;
                     if ($masterType && !empty($masterType->parent_id)) {
-                        $parentField = $fields->first(
-                            fn($f) => ($f->type ?? null) === 'master_data' && (int) $f->master_data_type_id === (int) $masterType->parent_id
-                        );
+                        $parentTypeId = (int) $masterType->parent_id;
+                        $parentField = $masterFieldByTypeId[$parentTypeId] ?? null;
 
                         if ($parentField) {
                             $parentVal = $this->resolveRowFieldValue((int) $parentField->id, $rowValues, $partitionValue, $effectivePartitionFieldId);
@@ -668,41 +939,60 @@ class FormEntryS
                                 continue;
                             }
 
-                            $parentLower = mb_strtolower($parentTrimmed, 'UTF-8');
-                            $parentItems = $itemsByType->get($masterType->parent_id, collect());
-                            $selectedParentItem = $parentItems->first(
-                                fn($i) => mb_strtolower(trim((string) $i->name), 'UTF-8') === $parentLower
-                            );
+                            $parentNorm = $this->normalizeCompareValue($parentTrimmed);
+                            $parentFold = $this->foldTurkishValue($parentTrimmed);
+                            $selectedParentItem = $parentLookup[$parentTypeId][$parentNorm]
+                                ?? ($parentFoldLookup[$parentTypeId][$parentFold] ?? null);
 
                             if (!$selectedParentItem) {
                                 $errors[] = "{$prefix}Satır {$rowNum}: [{$parentField->label}] alanında geçersiz değer ({$parentTrimmed}) bulunmaktadır.";
                                 continue;
                             }
 
-                            $valLower = mb_strtolower($valTrimmed, 'UTF-8');
-                            $typeItems = $itemsByType->get($field->master_data_type_id, collect());
-                            $matchedChild = $typeItems->first(
-                                fn($i) => (int) $i->parent_id === (int) $selectedParentItem->id
-                                    && mb_strtolower(trim((string) $i->name), 'UTF-8') === $valLower
-                            );
-
-                            if (!$matchedChild) {
-                                $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] değeri ({$valTrimmed}), seçili [{$parentField->label}] ({$selectedParentItem->name}) ile eşleşmemektedir.";
+                            $valNorm = $this->normalizeCompareValue($valTrimmed);
+                            $valFold = $this->foldTurkishValue($valTrimmed);
+                            if (empty($childLookup[$tId][$selectedParentItem['id']][$valNorm])
+                                && empty($childFoldLookup[$tId][$selectedParentItem['id']][$valFold])) {
+                                $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] değeri ({$valTrimmed}), seçili [{$parentField->label}] ({$selectedParentItem['name']}) ile eşleşmemektedir.";
                                 continue;
                             }
                         }
+                    } elseif (!empty($typeHasItems[$tId])) {
+                        $valNorm = $this->normalizeCompareValue($valTrimmed);
+                        $valFold = $this->foldTurkishValue($valTrimmed);
+                        if (!isset($parentLookup[$tId][$valNorm]) && !isset($parentFoldLookup[$tId][$valFold])) {
+                            $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında tanımlı olmayan değer ({$valTrimmed}) bulunmaktadır.";
+                            continue;
+                        }
+                    }
+                } elseif ($fType === 'user_list' && $valTrimmed !== '') {
+                    $valNorm = $this->normalizeCompareValue($valTrimmed);
+                    $valFold = $this->foldTurkishValue($valTrimmed);
+                    if (empty($allowedUsersByField[$fId][$valNorm]) && empty($allowedUsersFoldByField[$fId][$valFold])) {
+                        $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında geçersiz veya hariç tutulmuş kullanıcı ({$valTrimmed}) bulunmaktadır.";
+                        continue;
+                    }
+                } elseif ($fType === 'number' && $valTrimmed !== '' && $valTrimmed !== '-') {
+                    if ($this->normalizeNumericString($valTrimmed) === null) {
+                        $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında geçersiz sayısal değer ({$valTrimmed}) bulunmaktadır.";
+                        continue;
+                    }
+                } elseif ($fType === 'date' && $valTrimmed !== '') {
+                    if ($this->normalizeDateValue($valTrimmed, false) === null) {
+                        $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanında geçersiz tarih ({$valTrimmed}) bulunmaktadır.";
+                        continue;
                     }
                 }
 
-                if ($this->isMasterDataDisabledForRow($field, $fields, $rowValues, $partitionValue, $effectivePartitionFieldId, $itemsByType)) {
+                if ($this->isMasterDataDisabledForRowFast($field, $masterFieldByTypeId, $rowValues, $partitionValue, $effectivePartitionFieldId, $typeHasItems, $parentLookup, $hasChildrenByParent, $parentFoldLookup)) {
                     continue;
                 }
 
-                if (!$this->isFieldRequiredForRow($field, $rowValues, $partitionValue, $effectivePartitionFieldId)) {
+                if (!$this->isFieldRequiredForRow($field, $rowValues, $partitionValue, $effectivePartitionFieldId, $preRequired)) {
                     continue;
                 }
 
-                if ($valTrimmed === '') {
+                if ($valTrimmed === '' || ($fType === 'number' && $valTrimmed === '-')) {
                     $errors[] = "{$prefix}Satır {$rowNum}: [{$field->label}] alanı zorunludur ve boş bırakılamaz.";
                 }
             }
@@ -735,8 +1025,25 @@ class FormEntryS
         return $displayErrors;
     }
 
-    private function isFieldDisabledForRow($field, array $rowValues, ?string $partitionValue, ?int $partitionFieldId): bool
-    {
+    public function isFieldDisabledForRowPublic(
+        $field,
+        array $rowValues,
+        ?string $partitionValue,
+        ?int $partitionFieldId,
+        ?array $precomputedDisabledMap = null,
+        ?array $precomputedRequiredMap = null
+    ): bool {
+        return $this->isFieldDisabledForRow($field, $rowValues, $partitionValue, $partitionFieldId, $precomputedDisabledMap, $precomputedRequiredMap);
+    }
+
+    private function isFieldDisabledForRow(
+        $field,
+        array $rowValues,
+        ?string $partitionValue,
+        ?int $partitionFieldId,
+        ?array $precomputedDisabledMap = null,
+        ?array $precomputedRequiredMap = null
+    ): bool {
         if (!empty($field->is_disabled)) {
             return true;
         }
@@ -750,19 +1057,25 @@ class FormEntryS
             return false;
         }
 
-        $targetValStr = mb_strtolower(trim((string) $targetVal), 'UTF-8');
+        $targetValStr = $this->normalizeCompareValue((string) $targetVal);
 
         if (!empty($field->disabled_condition_value)) {
+            if ($precomputedDisabledMap !== null) {
+                return isset($precomputedDisabledMap[$targetValStr]);
+            }
             $disabledList = array_map(
-                fn($s) => mb_strtolower(trim($s), 'UTF-8'),
+                fn($s) => $this->normalizeCompareValue((string) $s),
                 explode(',', (string) $field->disabled_condition_value)
             );
             return in_array($targetValStr, $disabledList, true);
         }
 
         if (!empty($field->condition_value)) {
+            if ($precomputedRequiredMap !== null) {
+                return !isset($precomputedRequiredMap[$targetValStr]);
+            }
             $conditionList = array_map(
-                fn($s) => mb_strtolower(trim($s), 'UTF-8'),
+                fn($s) => $this->normalizeCompareValue((string) $s),
                 explode(',', (string) $field->condition_value)
             );
             return !in_array($targetValStr, $conditionList, true);
@@ -771,7 +1084,7 @@ class FormEntryS
         return false;
     }
 
-    private function isFieldCalculatedForRow($field, array $rowValues): bool
+    private function isFieldCalculatedForRow($field, array $rowValues, ?array $precomputedCalcMap = null): bool
     {
         if (empty($field->is_calculated)) {
             return false;
@@ -782,9 +1095,12 @@ class FormEntryS
             if ($val === null || trim((string) $val) === '') {
                 return false;
             }
-            $valStr = mb_strtolower(trim((string) $val), 'UTF-8');
+            $valStr = $this->normalizeCompareValue((string) $val);
+            if ($precomputedCalcMap !== null) {
+                return isset($precomputedCalcMap[$valStr]);
+            }
             $calcList = array_map(
-                fn($s) => mb_strtolower(trim($s), 'UTF-8'),
+                fn($s) => $this->normalizeCompareValue((string) $s),
                 explode(',', (string) $field->calc_condition_value)
             );
             return in_array($valStr, $calcList, true);
@@ -793,8 +1109,13 @@ class FormEntryS
         return true;
     }
 
-    private function isFieldRequiredForRow($field, array $rowValues, ?string $partitionValue, ?int $partitionFieldId): bool
-    {
+    private function isFieldRequiredForRow(
+        $field,
+        array $rowValues,
+        ?string $partitionValue,
+        ?int $partitionFieldId,
+        ?array $precomputedRequiredMap = null
+    ): bool {
         if (!empty($field->is_required)) {
             return true;
         }
@@ -802,9 +1123,12 @@ class FormEntryS
         if (!empty($field->condition_field_id) && !empty($field->condition_value)) {
             $targetVal = $this->resolveRowFieldValue((int) $field->condition_field_id, $rowValues, $partitionValue, $partitionFieldId);
             if ($targetVal !== null && trim((string) $targetVal) !== '') {
-                $targetValStr = mb_strtolower(trim((string) $targetVal), 'UTF-8');
+                $targetValStr = $this->normalizeCompareValue((string) $targetVal);
+                if ($precomputedRequiredMap !== null) {
+                    return isset($precomputedRequiredMap[$targetValStr]);
+                }
                 $conditionList = array_map(
-                    fn($s) => mb_strtolower(trim($s), 'UTF-8'),
+                    fn($s) => $this->normalizeCompareValue((string) $s),
                     explode(',', (string) $field->condition_value)
                 );
                 return in_array($targetValStr, $conditionList, true);
@@ -838,10 +1162,10 @@ class FormEntryS
                     return true;
                 }
 
-                $parentLower = mb_strtolower(trim((string) $selectedParentName), 'UTF-8');
+                $parentLower = $this->normalizeCompareValue((string) $selectedParentName);
                 $parentItems = $itemsByType->get($masterType->parent_id, collect());
                 $selectedParentItem = $parentItems->first(
-                    fn($i) => mb_strtolower(trim((string) $i->name), 'UTF-8') === $parentLower
+                    fn($i) => $this->normalizeCompareValue((string) $i->name) === $parentLower
                 );
                 if (!$selectedParentItem) {
                     return true;
@@ -854,6 +1178,53 @@ class FormEntryS
         return $typeItems->isEmpty();
     }
 
+    private function isMasterDataDisabledForRowFast(
+        $field,
+        array $masterFieldByTypeId,
+        array $rowValues,
+        ?string $partitionValue,
+        ?int $partitionFieldId,
+        array $typeHasItems,
+        array $parentLookup,
+        array $hasChildrenByParent,
+        array $parentFoldLookup = []
+    ): bool {
+        if (($field->type ?? null) !== 'master_data' || empty($field->master_data_type_id)) {
+            return false;
+        }
+
+        $masterType = $field->masterDataType;
+        if (!$masterType) {
+            return true;
+        }
+
+        $typeId = (int) $field->master_data_type_id;
+
+        if (!empty($masterType->parent_id)) {
+            $parentTypeId = (int) $masterType->parent_id;
+            $parentField = $masterFieldByTypeId[$parentTypeId] ?? null;
+
+            if ($parentField) {
+                $selectedParentName = $this->resolveRowFieldValue((int) $parentField->id, $rowValues, $partitionValue, $partitionFieldId);
+                if ($selectedParentName === null || trim((string) $selectedParentName) === '') {
+                    return true;
+                }
+
+                $parentNorm = $this->normalizeCompareValue((string) $selectedParentName);
+                $parentFold = $this->foldTurkishValue((string) $selectedParentName);
+                $selectedParentItem = $parentLookup[$parentTypeId][$parentNorm]
+                    ?? ($parentFoldLookup[$parentTypeId][$parentFold] ?? null);
+                if (!$selectedParentItem) {
+                    return true;
+                }
+
+                return empty($hasChildrenByParent[$typeId][$selectedParentItem['id']]);
+            }
+        }
+
+        return empty($typeHasItems[$typeId]);
+    }
+
     private function resolveRowFieldValue(int $fieldId, array $rowValues, ?string $partitionValue, ?int $partitionFieldId): mixed
     {
         if ($partitionFieldId && $fieldId === (int) $partitionFieldId && !empty($partitionValue)) {
@@ -861,5 +1232,250 @@ class FormEntryS
         }
 
         return $rowValues[$fieldId] ?? null;
+    }
+
+    public function normalizeCompareValue(?string $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+        $clean = str_replace(["\u{00A0}", "\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}"], ' ', $value);
+        $clean = trim((string) preg_replace('/\s+/u', ' ', $clean));
+        if ($clean === '') {
+            return '';
+        }
+        if (class_exists(\Normalizer::class)) {
+            $norm = \Normalizer::normalize($clean, \Normalizer::FORM_C);
+            if ($norm !== false) {
+                $clean = $norm;
+            }
+        }
+        $clean = str_replace(['İ', 'I'], ['i', 'ı'], $clean);
+        return mb_strtolower($clean, 'UTF-8');
+    }
+
+    public function foldTurkishValue(?string $value): string
+    {
+        $norm = $this->normalizeCompareValue($value);
+        if ($norm === '') {
+            return '';
+        }
+        return strtr($norm, [
+            'ı' => 'i',
+            'ğ' => 'g',
+            'ü' => 'u',
+            'ş' => 's',
+            'ö' => 'o',
+            'ç' => 'c',
+        ]);
+    }
+
+    /**
+     * @return string[]
+     */
+    public function resolveAllowedYears($field, ?int $currentYear = null): array
+    {
+        $opts = $field->options ?? [];
+        if (is_string($opts)) {
+            $decoded = json_decode($opts, true);
+            $opts = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($opts)) {
+            $opts = [];
+        }
+
+        $years = [];
+        if (($opts['year_mode'] ?? '') === 'custom' && !empty($opts['year_custom_list'])) {
+            foreach (explode(',', (string) $opts['year_custom_list']) as $token) {
+                $trimmed = trim($token);
+                if ($trimmed !== '' && is_numeric($trimmed)) {
+                    $y = (int) $trimmed;
+                    if ($y >= 1900 && $y <= 2200) {
+                        $years[] = $y;
+                    }
+                }
+            }
+        } else {
+            $cur = $currentYear ?? (int) date('Y');
+            $past = isset($opts['year_past']) ? (int) $opts['year_past'] : 1;
+            $future = isset($opts['year_future']) ? (int) $opts['year_future'] : 2;
+            for ($y = $cur - $past; $y <= $cur + $future; $y++) {
+                $years[] = $y;
+            }
+        }
+
+        $years = array_values(array_unique($years));
+        sort($years);
+        return array_map('strval', $years);
+    }
+
+    /**
+     * @return string[]
+     */
+    public function resolveAllowedSelectOptions($field): array
+    {
+        $opts = $field->options ?? [];
+        if (is_string($opts)) {
+            $decoded = json_decode($opts, true);
+            $opts = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($opts) || empty($opts)) {
+            return [];
+        }
+
+        $result = [];
+        if (array_is_list($opts)) {
+            foreach ($opts as $item) {
+                if (is_array($item)) {
+                    $candidate = (string) ($item['value'] ?? $item['name'] ?? $item['id'] ?? '');
+                } else {
+                    $candidate = (string) $item;
+                }
+                $trimmed = trim($candidate);
+                if ($trimmed !== '') {
+                    $result[] = $trimmed;
+                }
+            }
+        } else {
+            foreach ($opts as $k => $v) {
+                $kTrim = trim((string) $k);
+                if ($kTrim !== '') {
+                    $result[] = $kTrim;
+                }
+                if (is_scalar($v)) {
+                    $vTrim = trim((string) $v);
+                    if ($vTrim !== '') {
+                        $result[] = $vTrim;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($result));
+    }
+
+    /**
+     * @return int[]
+     */
+    public function resolveExcludedUserIds($field): array
+    {
+        $opts = $field->options ?? [];
+        if (is_string($opts)) {
+            $decoded = json_decode($opts, true);
+            $opts = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($opts) || empty($opts['excluded_user_ids']) || !is_array($opts['excluded_user_ids'])) {
+            return [];
+        }
+        return array_values(array_unique(array_map('intval', $opts['excluded_user_ids'])));
+    }
+
+    public function normalizeDateValue(mixed $raw, bool $allowExcelSerial = true): ?string
+    {
+        if ($raw === null || $raw === '') {
+            return null;
+        }
+
+        if (is_int($raw) || is_float($raw)) {
+            if (!$allowExcelSerial) {
+                return null;
+            }
+            $num = (float) $raw;
+            if ($num >= 25569 && $num <= 73050) {
+                try {
+                    return \PhpOffice\PhpSpreadsheet\Shared\Date::excelToDateTimeObject($num)->format('Y-m-d');
+                } catch (\Throwable $e) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        $clean = str_replace(["\u{00A0}", "\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}"], ' ', (string) $raw);
+        $clean = trim((string) preg_replace('/\s+/u', ' ', $clean));
+        if ($clean === '') {
+            return null;
+        }
+
+        if (is_numeric($clean)) {
+            if (!$allowExcelSerial) {
+                return null;
+            }
+            $num = (float) $clean;
+            if ($num >= 25569 && $num <= 73050) {
+                try {
+                    return \PhpOffice\PhpSpreadsheet\Shared\Date::excelToDateTimeObject($num)->format('Y-m-d');
+                } catch (\Throwable $e) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})$/', $clean, $m)) {
+            $y = (int) $m[1];
+            $mo = (int) $m[2];
+            $d = (int) $m[3];
+            return checkdate($mo, $d, $y) ? sprintf('%04d-%02d-%02d', $y, $mo, $d) : null;
+        }
+
+        if (preg_match('/^(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})$/', $clean, $m)) {
+            $d = (int) $m[1];
+            $mo = (int) $m[2];
+            $y = (int) $m[3];
+            return checkdate($mo, $d, $y) ? sprintf('%04d-%02d-%02d', $y, $mo, $d) : null;
+        }
+
+        return null;
+    }
+
+    public function normalizeNumericString(mixed $raw): ?string
+    {
+        if ($raw === null) {
+            return '';
+        }
+        if (is_int($raw) || is_float($raw)) {
+            $num = (float) $raw;
+            if (is_nan($num) || is_infinite($num)) {
+                return null;
+            }
+            return abs($num - round($num)) < 0.00001 ? (string) round($num) : (string) round($num, 2);
+        }
+
+        $clean = str_replace(["\u{00A0}", "\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}"], ' ', (string) $raw);
+        $clean = trim((string) preg_replace('/\s+/u', ' ', $clean));
+        if ($clean === '' || $clean === '-') {
+            return '';
+        }
+
+        $compact = str_replace(' ', '', $clean);
+        $numStr = null;
+
+        if (preg_match('/^-?\d{1,3}(\.\d{3})*,\d+$/', $compact)) {
+            // Türkçe format: nokta binlik, virgül ondalık (örn. 3.125,47)
+            $numStr = str_replace(['.', ','], ['', '.'], $compact);
+        } elseif (preg_match('/^-?\d{1,3}(\.\d{3})+$/', $compact)) {
+            // Türkçe binlik tam sayı (örn. 3.125 veya 1.000.000)
+            $numStr = str_replace('.', '', $compact);
+        } elseif (preg_match('/^-?\d+,\d+$/', $compact)) {
+            // Yalnızca virgüllü ondalık (örn. 12,5)
+            $numStr = str_replace(',', '.', $compact);
+        } elseif (preg_match('/^-?\d{1,3}(,\d{3})*\.\d+$/', $compact)) {
+            // US formatı: virgül binlik, nokta ondalık (örn. 1,250.50)
+            $numStr = str_replace(',', '', $compact);
+        } elseif (preg_match('/^-?\d+(\.\d+)?$/', $compact)) {
+            // Standart sayısal string (örn. 622641.51 veya 1250)
+            $numStr = $compact;
+        }
+
+        if ($numStr === null || !is_numeric($numStr)) {
+            return null;
+        }
+
+        $num = (float) $numStr;
+        if (is_nan($num) || is_infinite($num)) {
+            return null;
+        }
+        return abs($num - round($num)) < 0.00001 ? (string) round($num) : (string) round($num, 2);
     }
 }

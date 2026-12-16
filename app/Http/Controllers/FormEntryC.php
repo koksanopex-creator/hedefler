@@ -3,10 +3,14 @@
 namespace App\Http\Controllers;
 
 use App\Models\FormEntryM;
+use App\Models\FormEntryVersionM;
 use App\Models\FormTemplateM;
 use App\Models\FormRevisionRequestM;
 use App\Models\MasterDataItemM;
+use App\Models\UserM;
 use App\Services\FormEntryS;
+use App\Services\FormArchiveS;
+use App\Services\FormMasterMergeS;
 use App\Services\PermissionS;
 use App\Services\ActivityLogS;
 use App\Services\FormScheduleS;
@@ -25,19 +29,25 @@ class FormEntryC extends Controller
     protected ActivityLogS $activityLogService;
     protected FormScheduleS $formScheduleService;
     protected FormExportS $formExportService;
+    protected FormArchiveS $formArchiveService;
+    protected FormMasterMergeS $formMasterMergeService;
 
     public function __construct(
         FormEntryS $formEntryService,
         PermissionS $permissionService,
         ActivityLogS $activityLogService,
         FormScheduleS $formScheduleService,
-        FormExportS $formExportService
+        FormExportS $formExportService,
+        FormArchiveS $formArchiveService,
+        FormMasterMergeS $formMasterMergeService
     ) {
         $this->formEntryService = $formEntryService;
         $this->permissionService = $permissionService;
         $this->activityLogService = $activityLogService;
         $this->formScheduleService = $formScheduleService;
         $this->formExportService = $formExportService;
+        $this->formArchiveService = $formArchiveService;
+        $this->formMasterMergeService = $formMasterMergeService;
     }
 
     public function index(Request $request)
@@ -46,16 +56,46 @@ class FormEntryC extends Controller
         $isSuperAdmin = $user ? (($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1) : false;
         $baseQuery = $this->formEntryService->getVisibleEntriesQuery($user);
 
+        $folderViewEnabled = (bool) SettingS::get('folder_view_enabled', false);
+        $canViewFolders = $user ? ($isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.view_folders')) : false;
+        $canArchive = $user ? ($isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.archive')) : false;
+        $canMasterMerge = $user ? ($isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.master_merge')) : false;
+        $canViewAllEntries = $user ? ($isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.view_all')) : false;
+        $isFolderMode = $folderViewEnabled && $canViewFolders;
+
         $scope = $request->get('scope', 'all');
 
-        // Alt parçalar (bir konsolide forma bağlanmış olanlar) ana listede müstakil satır olarak değil,
-        // ana konsolide formun altında hiyerarşik alt bileşen olarak gösterilir.
-        $rootQuery = (clone $baseQuery)->whereNull('parent_id');
+        $folderTree = [];
+        $selectedYear = (int) now()->year;
+        $selectedFolder = (string) $request->get('folder', 'all');
+        $allowedFolders = ['all', 'approved', 'submitted', 'draft', 'rejected', 'archived'];
+        if (!in_array($selectedFolder, $allowedFolders, true)) {
+            $selectedFolder = 'all';
+        }
 
-        // Status sayaçları:
-        // Eğer kapsam 'partitions' ise tüm parçalı kayıtlar baz alınır,
-        // Diğer durumlarda (tümü veya konsolide) ana/bağımsız formlar baz alınarak mükerrer alt taslak kirliliği önlenir.
-        $countQuery = $scope === 'partitions' ? (clone $baseQuery)->whereNotNull('partition_value') : (clone $rootQuery);
+        if ($isFolderMode) {
+            $folderTree = $this->formArchiveService->buildFolderSummary(
+                $baseQuery,
+                false
+            );
+            $selectedYear = $request->filled('year')
+                ? (int) $request->input('year')
+                : (int) (array_key_first($folderTree) ?? now()->year);
+        }
+
+        $rootQuery = (clone $baseQuery)->whereNull('parent_id');
+        if ($isFolderMode) {
+            $rootQuery->whereRaw('COALESCE(form_entries.target_year, YEAR(form_entries.entry_date)) = ?', [$selectedYear])
+                ->where('is_archived', false);
+        } elseif (!$request->boolean('show_archived')) {
+            $rootQuery->where('is_archived', false);
+        }
+
+        $countQuery = $scope === 'partitions'
+            ? (clone $baseQuery)->whereNotNull('partition_value')
+                ->when($isFolderMode, fn($q) => $q->whereRaw('COALESCE(form_entries.target_year, YEAR(form_entries.entry_date)) = ?', [$selectedYear])->where('is_archived', false))
+                ->when(!$isFolderMode && !$request->boolean('show_archived'), fn($q) => $q->where('is_archived', false))
+            : (clone $rootQuery);
 
         $hasPendingRevisionScope = function ($q) use ($scope) {
             $q->whereHas('revisionRequests', fn($rq) => $rq->where('status', 'pending'));
@@ -77,8 +117,14 @@ class FormEntryC extends Controller
 
         $scopeCounts = [
             'all' => (clone $rootQuery)->count(),
-            'consolidated' => (clone $baseQuery)->where('is_consolidated', true)->count(),
-            'partitions' => (clone $baseQuery)->whereNotNull('partition_value')->count(),
+            'consolidated' => (clone $baseQuery)->where('is_consolidated', true)
+                ->when($isFolderMode, fn($q) => $q->whereRaw('COALESCE(form_entries.target_year, YEAR(form_entries.entry_date)) = ?', [$selectedYear])->where('is_archived', false))
+                ->when(!$isFolderMode && !$request->boolean('show_archived'), fn($q) => $q->where('is_archived', false))
+                ->count(),
+            'partitions' => (clone $baseQuery)->whereNotNull('partition_value')
+                ->when($isFolderMode, fn($q) => $q->whereRaw('COALESCE(form_entries.target_year, YEAR(form_entries.entry_date)) = ?', [$selectedYear])->where('is_archived', false))
+                ->when(!$isFolderMode && !$request->boolean('show_archived'), fn($q) => $q->where('is_archived', false))
+                ->count(),
         ];
 
         $query = clone $baseQuery;
@@ -90,6 +136,19 @@ class FormEntryC extends Controller
         } else {
             // 'all' görünümünde sadece kök formları getir (alt parçalar ana formun altında açılır/kapanır gösterilir)
             $query->whereNull('parent_id');
+        }
+
+        if ($isFolderMode) {
+            $query->whereRaw('COALESCE(form_entries.target_year, YEAR(form_entries.entry_date)) = ?', [$selectedYear]);
+            if ($selectedFolder === 'archived') {
+                $query->where('is_archived', true);
+            } elseif (in_array($selectedFolder, ['approved', 'submitted', 'draft', 'rejected'], true)) {
+                $query->where('is_archived', false)->where('status', $selectedFolder);
+            } else {
+                $query->where('is_archived', false);
+            }
+        } elseif (!$request->boolean('show_archived')) {
+            $query->where('is_archived', false);
         }
 
         if ($request->filled('status')) {
@@ -120,6 +179,7 @@ class FormEntryC extends Controller
             'user.role',
             'revisionRequests',
             'approver',
+            'archivedBy',
             'children.template',
             'children.rows',
             'children.versions',
@@ -146,6 +206,19 @@ class FormEntryC extends Controller
                 $latestForUser->whereNull('fe_u.parent_id');
             }
 
+            if ($isFolderMode) {
+                $latestForUser->whereRaw('COALESCE(fe_u.target_year, YEAR(fe_u.entry_date)) = ?', [$selectedYear]);
+                if ($selectedFolder === 'archived') {
+                    $latestForUser->where('fe_u.is_archived', true);
+                } elseif (in_array($selectedFolder, ['approved', 'submitted', 'draft', 'rejected'], true)) {
+                    $latestForUser->where('fe_u.is_archived', false)->where('fe_u.status', $selectedFolder);
+                } else {
+                    $latestForUser->where('fe_u.is_archived', false);
+                }
+            } elseif (!$request->boolean('show_archived')) {
+                $latestForUser->where('fe_u.is_archived', false);
+            }
+
             if ($request->filled('status') && in_array($request->status, ['draft', 'submitted', 'approved', 'rejected'])) {
                 $latestForUser->where('fe_u.status', $request->status);
             }
@@ -169,6 +242,8 @@ class FormEntryC extends Controller
                 ->whereNotNull('partition_value')
                 ->whereNull('parent_id')
                 ->where('is_consolidated', false)
+                ->where('is_master_merge', false)
+                ->where('is_archived', false)
                 ->with(['template', 'rows', 'user'])
                 ->orderBy('created_at', 'desc')
                 ->orderBy('id', 'desc')
@@ -178,6 +253,7 @@ class FormEntryC extends Controller
         $existingConsolidatedMap = $canConsolidate
             ? (clone $baseQuery)
                 ->where('is_consolidated', true)
+                ->where('is_archived', false)
                 ->orderBy('id', 'asc')
                 ->get(['id', 'user_id', 'form_template_id', 'title', 'status'])
                 ->keyBy(fn($e) => "{$e->user_id}_{$e->form_template_id}")
@@ -194,7 +270,123 @@ class FormEntryC extends Controller
             ? $existingConsolidatedMap->first(fn($c) => $c['user_id'] === $user->id)
             : null;
 
-        return view('form_entries.index', compact('entries', 'canViewApprover', 'statusCounts', 'scope', 'scopeCounts', 'eligibleForConsolidation', 'existingConsolidatedMap', 'currentUserConsolidated', 'canConsolidate', 'canDelete', 'canSeeMultipleUsers'));
+        $availableYears = DB::table('form_entries')
+            ->where('is_master_merge', false)
+            ->selectRaw('DISTINCT COALESCE(target_year, YEAR(entry_date)) as yr')
+            ->pluck('yr')
+            ->map(fn($y) => (int) $y)
+            ->merge([(int) now()->year, (int) now()->year + 1])
+            ->filter(fn($y) => $y >= 2000 && $y <= 2100)
+            ->unique()
+            ->sortDesc()
+            ->values()
+            ->all();
+
+        return view('form_entries.index', compact(
+            'entries',
+            'canViewApprover',
+            'statusCounts',
+            'scope',
+            'scopeCounts',
+            'eligibleForConsolidation',
+            'existingConsolidatedMap',
+            'currentUserConsolidated',
+            'canConsolidate',
+            'canDelete',
+            'canSeeMultipleUsers',
+            'isFolderMode',
+            'folderViewEnabled',
+            'canViewFolders',
+            'canArchive',
+            'folderTree',
+            'selectedYear',
+            'selectedFolder',
+            'availableYears'
+        ));
+    }
+
+    /**
+     * Sistem yöneticisine (ve form_entries.master_merge yetkisine) özel özerk Ana Veri Formları (Hibrit) alanı.
+     */
+    public function masterFormsIndex(Request $request)
+    {
+        $user = $request->user() ?? Auth::user();
+        $isSuperAdmin = $user
+            ? (($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || (int) $user->id === 1)
+            : false;
+
+        if (!$user || (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge'))) {
+            abort(403, 'Ana Veri Formları alanına erişim yetkiniz bulunmamaktadır.');
+        }
+
+        $tab = $request->get('tab') === 'archived' ? 'archived' : 'active';
+        $selectedYear = $request->filled('year') ? (int) $request->input('year') : null;
+        $selectedTemplateId = $request->filled('template_id') ? (int) $request->input('template_id') : null;
+        $search = trim((string) $request->get('search', ''));
+
+        $baseMasterQuery = FormEntryM::where('is_master_merge', true);
+        $activeCount = (clone $baseMasterQuery)->where('is_archived', false)->count();
+        $archivedCount = (clone $baseMasterQuery)->where('is_archived', true)->count();
+
+        $yearCounts = (clone $baseMasterQuery)
+            ->where('is_archived', $tab === 'archived')
+            ->selectRaw('COALESCE(target_year, YEAR(entry_date)) as yr, COUNT(*) as cnt')
+            ->groupBy('yr')
+            ->orderByDesc('yr')
+            ->pluck('cnt', 'yr')
+            ->toArray();
+
+        $query = (clone $baseMasterQuery)
+            ->where('is_archived', $tab === 'archived')
+            ->with(['template', 'user', 'archivedBy', 'versions'])
+            ->withCount('rows');
+
+        if ($selectedYear) {
+            $query->whereRaw('COALESCE(target_year, YEAR(entry_date)) = ?', [$selectedYear]);
+        }
+        if ($selectedTemplateId) {
+            $query->where('form_template_id', $selectedTemplateId);
+        }
+        if ($search !== '') {
+            $query->where('title', 'like', '%' . $search . '%');
+        }
+
+        $masterEntries = $query
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->paginate(20)
+            ->withQueryString();
+
+        $mergeTemplates = FormTemplateM::where('is_active', true)->orderBy('name')->get(['id', 'name']);
+
+        $availableYears = DB::table('form_entries')
+            ->selectRaw('DISTINCT COALESCE(target_year, YEAR(entry_date)) as yr')
+            ->pluck('yr')
+            ->map(fn($y) => (int) $y)
+            ->merge([(int) now()->year, (int) now()->year + 1])
+            ->filter(fn($y) => $y >= 2000 && $y <= 2100)
+            ->unique()
+            ->sortDesc()
+            ->values()
+            ->all();
+
+        $canArchive = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.archive');
+        $canDelete = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.delete') || $this->permissionService->hasPermission($user, 'form_entries.master_merge');
+
+        return view('master_forms.index', compact(
+            'masterEntries',
+            'tab',
+            'selectedYear',
+            'selectedTemplateId',
+            'search',
+            'activeCount',
+            'archivedCount',
+            'yearCounts',
+            'mergeTemplates',
+            'availableYears',
+            'canArchive',
+            'canDelete'
+        ));
     }
 
     public function selectTemplate(Request $request)
@@ -228,12 +420,16 @@ class FormEntryC extends Controller
                 ->where('user_id', $user->id)
                 ->whereNull('partition_value')
                 ->where('is_consolidated', false)
+                ->where('is_master_merge', false)
+                ->where('is_archived', false)
                 ->whereIn('status', ['draft', 'submitted', 'approved', 'rejected'])
                 ->latest()
                 ->first();
 
             $activePartialEntries = FormEntryM::where('form_template_id', $formTemplate->id)
                 ->where('user_id', $user->id)
+                ->where('is_master_merge', false)
+                ->where('is_archived', false)
                 ->where(function ($q) {
                     $q->whereNotNull('partition_value')
                       ->orWhere('is_consolidated', true);
@@ -288,6 +484,8 @@ class FormEntryC extends Controller
                 $existingEntryForPart = FormEntryM::where('form_template_id', $formTemplate->id)
                     ->where('user_id', $user->id)
                     ->where('partition_value', $partitionValue)
+                    ->where('is_master_merge', false)
+                    ->where('is_archived', false)
                     ->latest()
                     ->first();
 
@@ -330,6 +528,8 @@ class FormEntryC extends Controller
                 $userEntries = FormEntryM::where('form_template_id', $formTemplate->id)
                     ->where('user_id', $user->id)
                     ->whereNotNull('partition_value')
+                    ->where('is_master_merge', false)
+                    ->where('is_archived', false)
                     ->orderBy('id', 'desc')
                     ->get()
                     ->keyBy('partition_value');
@@ -352,8 +552,9 @@ class FormEntryC extends Controller
 
         // Artık taslak aramıyoruz, "Yeni Veri Girişi" her seferinde yepyeni bir kayıt açar.
         $existingEntry = null;
+        $existingRowsData = [];
 
-        $masterDataTree = \App\Models\MasterDataTypeM::with('items')->get()->keyBy('id')->toArray();
+        $masterDataTree = $this->buildMasterDataTreeForTemplate($formTemplate);
         $currentUserScope = $this->getUserScope($user);
         $usersList = \App\Models\UserM::where('is_active', true)->orderBy('name', 'asc')->get(['id', 'name', 'group_id'])->toArray();
         $rawPinned = $user->preferences['pinned_columns'][(string) $formTemplate->id] ?? [];
@@ -369,7 +570,95 @@ class FormEntryC extends Controller
             ];
         }
 
-        return view('form_entries.create', compact('formTemplate', 'date', 'existingEntry', 'masterDataTree', 'currentUserScope', 'usersList', 'pinnedColumns', 'partitionField', 'partitionValue'));
+        return view('form_entries.create', compact('formTemplate', 'date', 'existingEntry', 'existingRowsData', 'masterDataTree', 'currentUserScope', 'usersList', 'pinnedColumns', 'partitionField', 'partitionValue'));
+    }
+
+    /**
+     * Şablon (ve varsa kayıt snapshot'ı) içinde kullanılan master_data tipleri ile üst zincirini hafif sorguyla yükler.
+     */
+    private function buildMasterDataTreeForTemplate(FormTemplateM $formTemplate, ?array $extraFields = null): array
+    {
+        $formTemplate->loadMissing('fields');
+
+        $typeIds = [];
+        foreach ($formTemplate->fields as $f) {
+            if ($f->type === 'master_data' && !empty($f->master_data_type_id)) {
+                $typeIds[(int) $f->master_data_type_id] = true;
+            }
+        }
+        if (is_array($extraFields)) {
+            foreach ($extraFields as $f) {
+                $fType = is_array($f) ? ($f['type'] ?? null) : ($f->type ?? null);
+                $mId = is_array($f) ? ($f['master_data_type_id'] ?? null) : ($f->master_data_type_id ?? null);
+                if ($fType === 'master_data' && !empty($mId)) {
+                    $typeIds[(int) $mId] = true;
+                }
+            }
+        }
+
+        if (empty($typeIds)) {
+            return [];
+        }
+
+        $allTypes = DB::table('master_data_types')
+            ->get(['id', 'name', 'slug', 'parent_id', 'sort_mode'])
+            ->keyBy('id');
+
+        // Bağlı (cascading) üst tip zincirlerini de ekle
+        $neededIds = [];
+        $queue = array_keys($typeIds);
+        while (!empty($queue)) {
+            $tid = (int) array_pop($queue);
+            if ($tid <= 0 || isset($neededIds[$tid]) || !$allTypes->has($tid)) {
+                continue;
+            }
+            $neededIds[$tid] = true;
+            $parentId = (int) ($allTypes->get($tid)->parent_id ?? 0);
+            if ($parentId > 0 && !isset($neededIds[$parentId])) {
+                $queue[] = $parentId;
+            }
+        }
+
+        if (empty($neededIds)) {
+            return [];
+        }
+
+        $neededIdList = array_keys($neededIds);
+        $itemsByType = DB::table('master_data_items')
+            ->whereIn('type_id', $neededIdList)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get(['id', 'type_id', 'name', 'parent_id', 'sort_order', 'user_id'])
+            ->groupBy('type_id');
+
+        $tree = [];
+        foreach ($neededIdList as $tid) {
+            $t = $allTypes->get($tid);
+            if (!$t) {
+                continue;
+            }
+            $items = ($itemsByType->get($tid) ?? collect())->map(function ($item) {
+                return [
+                    'id' => (int) $item->id,
+                    'type_id' => (int) $item->type_id,
+                    'name' => $item->name,
+                    'parent_id' => $item->parent_id !== null ? (int) $item->parent_id : null,
+                    'sort_order' => (int) ($item->sort_order ?? 0),
+                    'user_id' => $item->user_id !== null ? (int) $item->user_id : null,
+                ];
+            })->values()->all();
+
+            $tree[(string) $tid] = [
+                'id' => (int) $t->id,
+                'name' => $t->name,
+                'slug' => $t->slug,
+                'parent_id' => $t->parent_id !== null ? (int) $t->parent_id : null,
+                'sort_mode' => $t->sort_mode,
+                'items' => $items,
+            ];
+        }
+
+        return $tree;
     }
 
     public function store(Request $request, FormTemplateM $formTemplate)
@@ -425,6 +714,8 @@ class FormEntryC extends Controller
                 ->where('user_id', $request->user()->id)
                 ->whereNull('partition_value')
                 ->where('is_consolidated', false)
+                ->where('is_master_merge', false)
+                ->where('is_archived', false)
                 ->whereIn('status', ['draft', 'submitted', 'approved', 'rejected'])
                 ->when($request->filled('entry_id'), function ($q) use ($request) {
                     $q->where('id', '!=', $request->entry_id);
@@ -434,6 +725,8 @@ class FormEntryC extends Controller
 
             $activePartialEntries = FormEntryM::where('form_template_id', $formTemplate->id)
                 ->where('user_id', $request->user()->id)
+                ->where('is_master_merge', false)
+                ->where('is_archived', false)
                 ->where(function ($q) {
                     $q->whereNotNull('partition_value')
                       ->orWhere('is_consolidated', true);
@@ -519,26 +812,104 @@ class FormEntryC extends Controller
         return redirect()->route('form-entries.index')->with('success', 'Veri girişi kaydedildi.');
     }
 
-    public function show(FormEntryM $formEntry)
+    /**
+     * Form verisi görüntüleme ve sürüm verisi okuma yetkisi ile grup izolasyonunu çözer.
+     */
+    private function resolveEntryViewAccess(UserM $user, FormEntryM $formEntry): array
     {
-        $user = Auth::user();
-        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if ($formEntry->isMasterMerge()) {
+            $canMasterMerge = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.master_merge');
+            return [
+                'allowed' => $canMasterMerge,
+                'isSuperAdmin' => $isSuperAdmin,
+                'hasGlobalView' => false,
+                'hasGroupView' => false,
+                'isGroupManagerOfUser' => false,
+                'isSameGroup' => false,
+            ];
+        }
+
         $formEntry->loadMissing('user');
 
         $hasGlobalView = $this->permissionService->hasPermission($user, 'form_entries.view_all');
         $hasGroupView = $this->permissionService->hasPermission($user, 'form_entries.view_group');
-        $isGroupManagerOfUser = $formEntry->user && $formEntry->user->group_id && $user->managedGroups()->where('groups.id', $formEntry->user->group_id)->exists();
-        $isSameGroup = $formEntry->user && $formEntry->user->group_id && $user->group_id && (int) $user->group_id === (int) $formEntry->user->group_id;
+        $isSameGroup = $formEntry->user
+            && $formEntry->user->group_id
+            && $user->group_id
+            && (int) $user->group_id === (int) $formEntry->user->group_id;
+
+        $isGroupManagerOfUser = false;
+        if (!$isSuperAdmin && $formEntry->user && $formEntry->user->group_id) {
+            $isGroupManagerOfUser = $user->managedGroups()->where('groups.id', $formEntry->user->group_id)->exists();
+        }
+
+        $allowed = (int) $formEntry->user_id === (int) $user->id
+            || $isSuperAdmin
+            || $hasGlobalView
+            || ($hasGroupView && ($isGroupManagerOfUser || $isSameGroup));
+
+        return [
+            'allowed' => $allowed,
+            'isSuperAdmin' => $isSuperAdmin,
+            'hasGlobalView' => $hasGlobalView,
+            'hasGroupView' => $hasGroupView,
+            'isGroupManagerOfUser' => $isGroupManagerOfUser,
+            'isSameGroup' => $isSameGroup,
+        ];
+    }
+
+    /**
+     * Form satır ve hücre değerlerini 23k+ Eloquent modeli hidrate etmeden JOIN ile hafifçe çeker.
+     */
+    private function loadEntryRowsData(int $formEntryId): array
+    {
+        $rawRows = DB::table('form_entry_rows')
+            ->where('form_entry_id', $formEntryId)
+            ->orderBy('row_order')
+            ->get(['id', 'source_entry_id', 'source_status', 'source_user_name']);
+
+        if ($rawRows->isEmpty()) {
+            return [];
+        }
+
+        $valuesByRow = [];
+        $rawValues = DB::table('form_entry_values as v')
+            ->join('form_entry_rows as r', 'r.id', '=', 'v.form_entry_row_id')
+            ->where('r.form_entry_id', $formEntryId)
+            ->get(['v.form_entry_row_id', 'v.form_field_id', 'v.value']);
+
+        foreach ($rawValues as $rv) {
+            $valuesByRow[$rv->form_entry_row_id][$rv->form_field_id] = $rv->value;
+        }
+
+        return $rawRows->map(function ($row) use ($valuesByRow) {
+            return [
+                'id' => (int) $row->id,
+                'source_entry_id' => $row->source_entry_id ? (int) $row->source_entry_id : null,
+                'source_status' => $row->source_status ?: null,
+                'source_user_name' => $row->source_user_name ?: null,
+                'values' => (object) ($valuesByRow[$row->id] ?? []),
+            ];
+        })->values()->all();
+    }
+
+    public function show(FormEntryM $formEntry)
+    {
+        $user = Auth::user();
+        $access = $this->resolveEntryViewAccess($user, $formEntry);
 
         // Yetki ve Grup İzolasyonu Kontrolü
-        if (
-            $formEntry->user_id !== $user->id &&
-            !$isSuperAdmin &&
-            !$hasGlobalView &&
-            !($hasGroupView && ($isGroupManagerOfUser || $isSameGroup))
-        ) {
+        if (!$access['allowed']) {
             abort(403);
         }
+
+        $isSuperAdmin = $access['isSuperAdmin'];
+        $hasGlobalView = $access['hasGlobalView'];
+        $isGroupManagerOfUser = $access['isGroupManagerOfUser'];
 
         // Başkasının verisine bakıyorsa logla
         if ($formEntry->user_id !== $user->id) {
@@ -553,23 +924,48 @@ class FormEntryC extends Controller
             );
         }
 
-        $formEntry->load([
+        $relationsToLoad = [
             'template.fields',
-            'rows.values',
             'user.group',
             'user.managedGroups',
             'user.role',
             'revisionRequests.reviewer',
             'revisionRequests.user',
-            'approver.role',
-            'versions.user',
-            'children.rows',
-            'children.user.group',
-            'children.user.managedGroups',
-            'children.user.role',
-            'children.revisionRequests',
-            'parent'
-        ]);
+            'versions' => function ($query) {
+                $query->select([
+                    'id',
+                    'form_entry_id',
+                    'version_number',
+                    'status',
+                    'action_type',
+                    'user_id',
+                    'row_count',
+                    'summary',
+                    'created_at',
+                    'updated_at',
+                ])->orderByDesc('version_number');
+            },
+            'versions.user:id,name',
+        ];
+        if (!empty($formEntry->approved_by)) {
+            $relationsToLoad[] = 'approver.role';
+        }
+        if ($formEntry->is_consolidated) {
+            $relationsToLoad = array_merge($relationsToLoad, [
+                'children.rows',
+                'children.user.group',
+                'children.user.managedGroups',
+                'children.user.role',
+                'children.revisionRequests',
+            ]);
+        }
+        if (!empty($formEntry->parent_id)) {
+            $relationsToLoad[] = 'parent';
+        }
+
+        $formEntry->loadMissing($relationsToLoad);
+
+        $entryRowsData = $this->loadEntryRowsData((int) $formEntry->id);
 
         // Onay Yetkisi & Grup İzolasyonu Kontrolü (view_all yoksa yalnızca sorumlu olduğu grup onaylanabilir)
         $hasGlobalApprove = $this->permissionService->hasPermission($user, 'form_entries.approve');
@@ -640,8 +1036,17 @@ class FormEntryC extends Controller
         }
 
         // Onaya Gönderme ve Geri Çekme Yetkileri (Form sahibi veya Superadmin)
-        $canSubmitApproval = ($isSelf || $isSuperAdmin) && $formEntry->status === 'draft';
-        $canWithdraw = ($isSelf || $isSuperAdmin) && in_array($formEntry->status, ['draft', 'submitted']);
+        $canSubmitApproval = ($isSelf || $isSuperAdmin) && $formEntry->status === 'draft' && !$formEntry->isMasterMerge() && !$formEntry->isArchived();
+        $canWithdraw = ($isSelf || $isSuperAdmin) && in_array($formEntry->status, ['draft', 'submitted']) && !$formEntry->isMasterMerge() && !$formEntry->isArchived();
+        $canArchive = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.archive');
+        $canMasterMerge = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.master_merge');
+
+        if ($formEntry->isArchived()) {
+            $canApprove = false;
+            $canRevert = false;
+            $canRequestRevision = false;
+            $canManageRevision = false;
+        }
 
         // Konsolide form parçalarını toplu onaya gönderme yetkisi (Ana form zaten taslaksa ana form onaya gönderilirken tüm parçaları da gönderir; o yüzden sadece ana form submitted/approved iken taslak kalan parçalar için geçerlidir)
         $draftChildren = $formEntry->is_consolidated ? $formEntry->children->where('status', 'draft') : collect();
@@ -664,16 +1069,17 @@ class FormEntryC extends Controller
         if ($canViewLogs || $canViewHistory) {
             $baseLogsQuery = \App\Models\ActivityLogM::where('model_type', FormEntryM::class)
                 ->where('model_id', $formEntry->id)
-                ->with(['user.role', 'user.group'])
+                ->with(['user.role', 'user.group', 'user.managedGroups'])
                 ->orderBy('created_at', 'desc');
 
             if ($canViewLogs) {
-                $logs = (clone $baseLogsQuery)->get();
-            }
-
-            if ($canViewHistory) {
+                $logs = $baseLogsQuery->get();
+                if ($canViewHistory) {
+                    $historyLogs = $logs->where('action', '!=', 'form_entry.view')->values();
+                }
+            } elseif ($canViewHistory) {
                 // Tarihçe modalı için görüntüleme (view) dışındaki gerçek işlem ve durum değişiklikleri
-                $historyLogs = (clone $baseLogsQuery)
+                $historyLogs = $baseLogsQuery
                     ->where('action', '!=', 'form_entry.view')
                     ->get();
             }
@@ -681,6 +1087,7 @@ class FormEntryC extends Controller
 
         return view('form_entries.show', compact(
             'formEntry',
+            'entryRowsData',
             'logs',
             'historyLogs',
             'canViewLogs',
@@ -708,8 +1115,52 @@ class FormEntryC extends Controller
             'approvalWaitText',
             'approvedByDisplayName',
             'approvedByLinkId',
-            'approvalElapsedText'
+            'approvalElapsedText',
+            'canArchive',
+            'canMasterMerge'
         ));
+    }
+
+    /**
+     * Sürüm kıyaslama modu açıldığında istenen sürümlerin rows_data JSON'unu AJAX ile döner.
+     */
+    public function versionsData(Request $request, FormEntryM $formEntry)
+    {
+        $access = $this->resolveEntryViewAccess(Auth::user(), $formEntry);
+        if (!$access['allowed']) {
+            abort(403);
+        }
+
+        $rawParam = $request->query('version_ids');
+        $versionIds = [];
+        if (is_array($rawParam)) {
+            $versionIds = $rawParam;
+        } elseif (is_string($rawParam) && trim($rawParam) !== '') {
+            $versionIds = explode(',', $rawParam);
+        }
+
+        $versionIds = array_slice(
+            array_values(array_unique(array_filter(array_map('intval', $versionIds), fn (int $id) => $id > 0))),
+            0,
+            50
+        );
+
+        $query = FormEntryVersionM::where('form_entry_id', $formEntry->id);
+        if (!empty($versionIds)) {
+            $query->whereIn('id', $versionIds);
+        }
+
+        $versions = $query->orderByDesc('version_number')
+            ->get(['id', 'version_number', 'rows_data'])
+            ->map(function ($v) {
+                return [
+                    'id' => (int) $v->id,
+                    'version_number' => (int) $v->version_number,
+                    'rows_data' => $v->rows_data ?? [],
+                ];
+            })->values();
+
+        return response()->json(['versions' => $versions]);
     }
 
     public function edit(FormEntryM $formEntry)
@@ -717,8 +1168,16 @@ class FormEntryC extends Controller
         $user = Auth::user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
 
-        // Yetki kontrolü: Onaylanmışsa sadece Sistem Yöneticisi doğrudan düzenleyebilir.
-        if ($formEntry->status === 'approved') {
+        if ($formEntry->isArchived()) {
+            return redirect()->route('form-entries.show', $formEntry)
+                ->with('error', 'Arşivlenmiş kayıtlar kilitlidir. Düzenleme yapabilmek için önce arşivden çıkarınız.');
+        }
+
+        if ($formEntry->isMasterMerge()) {
+            if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge')) {
+                abort(403, 'Ana Veri Formunu düzenleme yetkiniz bulunmamaktadır.');
+            }
+        } elseif ($formEntry->status === 'approved') {
             if (!$isSuperAdmin) {
                 abort(403, 'Onaylanmış bir formu sadece Sistem Yöneticisi doğrudan düzenleyebilir. Düzenleme yapabilmek için lütfen form detayından "Düzenleme Talep Et (Revizyon)" butonunu kullanınız.');
             }
@@ -734,8 +1193,14 @@ class FormEntryC extends Controller
             }
         }
 
-        // Snapshot alanlarını yükle
-        $formEntry->load(['template.fields', 'rows.values', 'partitionField']);
+        // Snapshot alanlarını yükle (satır/hücre Eloquent hidrasyonu olmadan)
+        $editRelations = ['template.fields'];
+        if (!empty($formEntry->partition_value)) {
+            $editRelations[] = 'partitionField';
+        }
+        $formEntry->loadMissing($editRelations);
+
+        $existingRowsData = $this->loadEntryRowsData((int) $formEntry->id);
 
         $formTemplate = $formEntry->template;
         $date = $formEntry->entry_date->format('Y-m-d');
@@ -745,7 +1210,10 @@ class FormEntryC extends Controller
             ? ($formEntry->partitionField ?? $formTemplate->partitionField)
             : null;
 
-        $masterDataTree = \App\Models\MasterDataTypeM::with('items')->get()->keyBy('id')->toArray();
+        $masterDataTree = $this->buildMasterDataTreeForTemplate(
+            $formTemplate,
+            is_array($formEntry->template_snapshot) ? $formEntry->template_snapshot : null
+        );
         $currentUserScope = $this->getUserScope($user);
         $usersList = \App\Models\UserM::where('is_active', true)->orderBy('name', 'asc')->get(['id', 'name', 'group_id'])->toArray();
         $rawPinned = $user->preferences['pinned_columns'][(string) $formTemplate->id] ?? [];
@@ -761,13 +1229,78 @@ class FormEntryC extends Controller
             ];
         }
 
-        return view('form_entries.create', compact('formTemplate', 'date', 'existingEntry', 'masterDataTree', 'currentUserScope', 'usersList', 'pinnedColumns', 'partitionField', 'partitionValue'));
+        return view('form_entries.create', compact('formTemplate', 'date', 'existingEntry', 'existingRowsData', 'masterDataTree', 'currentUserScope', 'usersList', 'pinnedColumns', 'partitionField', 'partitionValue'));
     }
 
     public function update(Request $request, FormEntryM $formEntry)
     {
         $user = Auth::user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
+
+        if ($formEntry->isArchived()) {
+            $msg = 'Arşivlenmiş kayıtlar kilitlidir. Güncelleme yapabilmek için önce arşivden çıkarınız.';
+            if ($request->wantsJson() || $request->ajax()) {
+                return response()->json(['success' => false, 'message' => $msg], 422);
+            }
+            return back()->with('error', $msg);
+        }
+
+        if ($request->has('rows_json') && is_string($request->rows_json)) {
+            $decoded = json_decode($request->rows_json, true);
+            if (is_array($decoded)) {
+                $request->merge(['rows' => $decoded]);
+            }
+        }
+
+        if ($formEntry->isMasterMerge()) {
+            if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge')) {
+                abort(403, 'Ana Veri Formunu güncelleme yetkiniz yok.');
+            }
+
+            $request->validate([
+                'entry_date' => 'required|date',
+                'rows' => 'required|array',
+                'title' => 'nullable|string|max:255',
+            ]);
+
+            $rowMeta = [];
+            if ($request->has('row_meta_json') && is_string($request->row_meta_json)) {
+                $decodedMeta = json_decode($request->row_meta_json, true);
+                if (is_array($decodedMeta)) {
+                    $rowMeta = $decodedMeta;
+                }
+            }
+
+            try {
+                $savedEntry = $this->formMasterMergeService->saveMasterMerge(
+                    $formEntry,
+                    $user,
+                    $request->entry_date,
+                    $request->rows,
+                    $request->input('title'),
+                    false,
+                    $rowMeta
+                );
+
+                $this->activityLogService->log(
+                    'form_entry.master_merge_update',
+                    "Ana Veri Formu (#{$savedEntry->id} - {$savedEntry->title}) güncellendi.",
+                    $savedEntry
+                );
+
+                if ($request->wantsJson() || $request->ajax()) {
+                    return response()->json([
+                        'success' => true,
+                        'entry_id' => $savedEntry->id,
+                        'updated_at_time' => $savedEntry->updated_at->format('H:i'),
+                    ]);
+                }
+
+                return redirect()->route('form-entries.edit', $savedEntry)->with('success', 'Ana Veri Formu başarıyla güncellendi.');
+            } catch (\Exception $e) {
+                return $this->handleSaveException($request, $e, 'update_master_merge');
+            }
+        }
 
         if ($formEntry->status === 'approved') {
             if (!$isSuperAdmin) {
@@ -785,27 +1318,21 @@ class FormEntryC extends Controller
             }
         }
 
-        if ($request->has('rows_json') && is_string($request->rows_json)) {
-            $decoded = json_decode($request->rows_json, true);
-            if (is_array($decoded)) {
-                $request->merge(['rows' => $decoded]);
-            }
-        }
-
         $request->validate([
             'entry_date' => 'required|date',
             'rows' => 'required|array',
             'action' => 'required|in:draft,submit'
         ]);
 
-        // Düzenleme öncesi mevcut alan değerlerini haritalandır (Detaylı Diff / Audit Trail için)
-        $formEntry->loadMissing(['template.fields', 'rows.values']);
+        // Düzenleme öncesi mevcut alan değerlerini Eloquent hidrasyonu olmadan hafif sorguyla haritalandır
+        $formEntry->loadMissing(['template.fields']);
         $fieldsMap = $formEntry->template->fields->pluck('label', 'id')->toArray();
 
+        $oldRowsList = $this->loadEntryRowsData((int) $formEntry->id);
         $oldRowsData = [];
-        foreach ($formEntry->rows as $rIdx => $r) {
-            foreach ($r->values as $v) {
-                $oldRowsData[$rIdx][$v->form_field_id] = $v->value;
+        foreach ($oldRowsList as $rIdx => $r) {
+            foreach ((array) $r['values'] as $fId => $val) {
+                $oldRowsData[$rIdx][(int) $fId] = $val;
             }
         }
 
@@ -851,16 +1378,16 @@ class FormEntryC extends Controller
             return $this->handleSaveException($request, $e, 'update');
         }
 
-        // Değişiklikleri kalem kalem tespit et (Field-level diffing)
-        $formEntry->load('rows.values');
+        // Değişiklikleri kalem kalem tespit et (hafif dizi üzerinden)
+        $newRowsList = $this->loadEntryRowsData((int) $formEntry->id);
         $fieldDiffs = [];
-        foreach ($formEntry->rows as $rIdx => $newRow) {
+        foreach ($newRowsList as $rIdx => $newRow) {
             $rowNum = $rIdx + 1;
-            foreach ($newRow->values as $newVal) {
-                $fId = $newVal->form_field_id;
+            foreach ((array) $newRow['values'] as $fId => $currValRaw) {
+                $fId = (int) $fId;
                 $fLabel = $fieldsMap[$fId] ?? "Alan #{$fId}";
                 $oldVal = $oldRowsData[$rIdx][$fId] ?? '';
-                $currVal = $newVal->value ?? '';
+                $currVal = $currValRaw ?? '';
                 if ((string) $oldVal !== (string) $currVal) {
                     $oldDisplay = $oldVal === '' ? '(Boş)' : $oldVal;
                     $currDisplay = $currVal === '' ? '(Boş)' : $currVal;
@@ -917,6 +1444,10 @@ class FormEntryC extends Controller
     {
         $user = $request->user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
+
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş kayıtlar kilitlidir. Onay veya ret işlemi için önce arşivden çıkarınız.');
+        }
 
         // Yetki ve Grup İzolasyonu Kontrolü (Model 1)
         $hasGlobalView = $this->permissionService->hasPermission($user, 'form_entries.view_all');
@@ -1039,6 +1570,10 @@ class FormEntryC extends Controller
             abort(403, 'Bu formun onay durumunu geri alma yetkiniz bulunmamaktadır.');
         }
 
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş formun onayı geri alınamaz. Önce arşivden çıkarınız.');
+        }
+
         if (!in_array($formEntry->status, ['approved', 'rejected'])) {
             return back()->with('error', 'Sadece onaylanmış veya reddedilmiş formların onayı geri alınabilir.');
         }
@@ -1116,6 +1651,10 @@ class FormEntryC extends Controller
             'entry_ids.min' => 'En az 1 adet parçalı form seçilmelidir.'
         ]);
 
+        if (FormEntryM::whereIn('id', $request->entry_ids)->where('is_archived', true)->exists()) {
+            return back()->with('error', 'Arşivlenmiş formlar konsolide edilemez. Önce arşivden çıkarınız.');
+        }
+
         // Kullanıcı yetki ve mülkiyet kontrolü: Superadmin değilse sadece kendi girdiği parçaları birleştirebilir
         if (!$isSuperAdmin) {
             $otherUserEntries = FormEntryM::whereIn('id', $request->entry_ids)
@@ -1169,6 +1708,10 @@ class FormEntryC extends Controller
             abort(403, 'Yalnızca kendi konsolide formunuzu dağıtabilirsiniz.');
         }
 
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş konsolide form dağıtılamaz. Önce arşivden çıkarınız.');
+        }
+
         try {
             $childCount = $formEntry->children()->count();
             $this->formEntryService->dissolveConsolidation($formEntry, $user);
@@ -1193,6 +1736,13 @@ class FormEntryC extends Controller
     {
         $user = $request->user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
+
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş kayıtlar kilitlidir ve onaya gönderilemez.');
+        }
+        if ($formEntry->isMasterMerge()) {
+            return back()->with('error', 'Birleştirilmiş Ana Veri Formları bağımsız yönetim çalışma kopyasıdır ve onay akışına gönderilmez.');
+        }
 
         if ($formEntry->user_id !== $user->id && !$isSuperAdmin) {
             abort(403, 'Bu formu sadece formu oluşturan kullanıcı veya Sistem Yöneticisi onaya gönderebilir.');
@@ -1348,6 +1898,10 @@ class FormEntryC extends Controller
         $user = $request->user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
 
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş kayıtlar kilitlidir ve geri çekilemez/silinemez.');
+        }
+
         if ($formEntry->user_id !== $user->id && !$isSuperAdmin) {
             abort(403, 'Bu formu sadece formu oluşturan kullanıcı veya Sistem Yöneticisi geri çekebilir.');
         }
@@ -1418,6 +1972,10 @@ class FormEntryC extends Controller
     {
         $user = $request->user();
         $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi') || $this->permissionService->hasPermission($user, 'roles.manage') || $user->id === 1;
+
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş kayıtlar kilitlidir ve revizyon talebi oluşturulamaz.');
+        }
 
         if (!SettingS::get('form_revision_enabled', true)) {
             abort(403, 'Form revizyon / düzenleme talebi özelliği sistem genelinde kapatılmıştır.');
@@ -1662,8 +2220,19 @@ class FormEntryC extends Controller
     public function destroy(Request $request, FormEntryM $formEntry)
     {
         $user = $request->user();
-        $canDelete = $this->permissionService->hasPermission($user, 'form_entries.delete')
-            || ($formEntry->user_id === $user->id && $formEntry->status === 'draft');
+        if ($formEntry->isArchived()) {
+            return back()->with('error', 'Arşivlenmiş kayıtlar kilitlidir. Silmek için önce arşivden çıkarınız.');
+        }
+        $wasMasterMerge = $formEntry->isMasterMerge();
+        if ($wasMasterMerge) {
+            $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+                || $this->permissionService->hasPermission($user, 'roles.manage')
+                || (int) $user->id === 1;
+            $canDelete = $isSuperAdmin || $this->permissionService->hasPermission($user, 'form_entries.master_merge');
+        } else {
+            $canDelete = $this->permissionService->hasPermission($user, 'form_entries.delete')
+                || ($formEntry->user_id === $user->id && $formEntry->status === 'draft');
+        }
 
         if (!$canDelete) {
             abort(403, 'Form kaydını silme yetkiniz yok.');
@@ -1685,13 +2254,15 @@ class FormEntryC extends Controller
             $formEntry
         );
 
-        \App\Services\NotificationS::dispatch('form.deleted', [
-            'form_name' => $template->name,
-        ]);
+        if (!$wasMasterMerge) {
+            \App\Services\NotificationS::dispatch('form.deleted', [
+                'form_name' => $template->name,
+            ]);
+        }
 
         $formEntry->delete();
 
-        if ($wasApproved) {
+        if ($wasApproved && !$wasMasterMerge) {
             $targets = \App\Models\KpiTargetM::where('form_template_id', $templateId)
                 ->where('target_year', $entryYear)
                 ->where('status', 'active')
@@ -1700,6 +2271,10 @@ class FormEntryC extends Controller
             foreach ($targets as $target) {
                 $kpiS->calculateTargetRealization($target);
             }
+        }
+
+        if ($wasMasterMerge) {
+            return redirect()->route('master-forms.index')->with('success', 'Ana veri formu başarıyla silindi.');
         }
 
         $previousUrl = $request->headers->get('referer') ?? url()->previous();
@@ -1730,6 +2305,10 @@ class FormEntryC extends Controller
 
         if ($entries->isEmpty()) {
             return back()->with('warning', 'Silinecek geçerli form kaydı bulunamadı.');
+        }
+
+        if ($entries->contains(fn($e) => $e->isArchived())) {
+            return back()->with('error', 'Seçilen kayıtlar arasında arşivlenmiş (kilitli) formlar bulunmaktadır. Silmek için önce arşivden çıkarınız.');
         }
 
         $deletedCount = 0;
@@ -1841,36 +2420,137 @@ class FormEntryC extends Controller
             $allowedNames = array_values(array_filter(array_map('trim', $userScope['allowed_user_names'] ?? [])));
             $singleAllowedUserName = (!$userScope['is_admin'] && count($allowedNames) === 1) ? $allowedNames[0] : null;
 
-            // Bağlı (cascading) master_data alanları için öğeleri tek sorguda önden yükle (N+1 önlemi)
+            // Bağlı (cascading) master_data alanları için öğeleri hafif DB::table ile tek sorguda çekip O(1) hash haritaları kur
             $masterTypeIds = $fields->where('type', 'master_data')->pluck('master_data_type_id')->filter()->unique();
             $parentTypeIds = $fields->where('type', 'master_data')->map(fn($f) => $f->masterDataType?->parent_id)->filter()->unique();
-            $allNeededTypeIds = $masterTypeIds->merge($parentTypeIds)->unique()->values();
-            $itemsByType = $allNeededTypeIds->isNotEmpty()
-                ? MasterDataItemM::whereIn('type_id', $allNeededTypeIds)
-                    ->get(['id', 'type_id', 'parent_id', 'name'])
-                    ->groupBy('type_id')
-                : collect();
+            $allNeededTypeIds = $masterTypeIds->merge($parentTypeIds)->unique()->values()->all();
 
-            $cascadingChildSpecs = [];
-            foreach ($fields as $cf) {
-                if ($cf->type === 'master_data' && !empty($cf->master_data_type_id) && !empty($cf->masterDataType?->parent_id)) {
-                    $parentF = $fields->first(
-                        fn($pf) => $pf->type === 'master_data' && (int) $pf->master_data_type_id === (int) $cf->masterDataType->parent_id
-                    );
-                    if ($parentF) {
-                        $cascadingChildSpecs[] = [
-                            'field' => $cf,
-                            'parentField' => $parentF,
-                            'parentTypeId' => (int) $cf->masterDataType->parent_id,
-                            'childTypeId' => (int) $cf->master_data_type_id,
-                        ];
+            $cleanCellString = static function (string $s): string {
+                $s = str_replace(["\xC2\xA0", "\xE2\x80\x8B", "\xE2\x80\x8C", "\xE2\x80\x8D", "\xEF\xBB\xBF"], [' ', '', '', '', ''], $s);
+                return trim((string) preg_replace('/\s+/u', ' ', $s));
+            };
+
+            $trLower = static function (string $s): string {
+                if (class_exists(\Normalizer::class)) {
+                    $norm = \Normalizer::normalize($s, \Normalizer::FORM_C);
+                    if ($norm !== false) {
+                        $s = $norm;
+                    }
+                }
+                $s = strtr($s, ['İ' => 'i', 'I' => 'ı', 'Ş' => 'ş', 'Ğ' => 'ğ', 'Ü' => 'ü', 'Ö' => 'ö', 'Ç' => 'ç']);
+                $s = mb_strtolower($s, 'UTF-8');
+                return str_replace("\xCC\x87", '', $s);
+            };
+
+            $trFold = static function (string $s) use ($trLower): string {
+                return strtr($trLower($s), ['ı' => 'i', 'ğ' => 'g', 'ü' => 'u', 'ş' => 's', 'ö' => 'o', 'ç' => 'c']);
+            };
+
+            $formatCanonicalNum = static function (float $num): string {
+                $s = rtrim(rtrim(sprintf('%.4F', $num), '0'), '.');
+                return 'num:' . ($s === '-0' ? '0' : $s);
+            };
+
+            $parentLookup = []; // [type_id] => ['exact' => [...], 'fold' => [...], 'num' => [...]]
+            $childLookup = [];  // [type_id][parent_id] => ['exact' => [...], 'fold' => [...], 'num' => [...]]
+
+            if (!empty($allNeededTypeIds)) {
+                $rawMdItems = DB::table('master_data_items')
+                    ->whereIn('type_id', $allNeededTypeIds)
+                    ->get(['id', 'type_id', 'parent_id', 'name']);
+
+                foreach ($rawMdItems as $mdItem) {
+                    $tId = (int) $mdItem->type_id;
+                    $pId = $mdItem->parent_id !== null ? (int) $mdItem->parent_id : 0;
+                    $canonical = (string) $mdItem->name;
+                    $trimmedName = $cleanCellString($canonical);
+                    if ($trimmedName === '') {
+                        continue;
+                    }
+
+                    $kExact = $trLower($trimmedName);
+                    $kFold = $trFold($trimmedName);
+                    $kNum = null;
+                    if (preg_match('/^-?\d{1,3}(\.\d{3})+$/', $trimmedName)) {
+                        $kNum = $formatCanonicalNum((float) str_replace('.', '', $trimmedName));
+                    } elseif (preg_match('/^-?\d+([.,]\d+)?$/', $trimmedName)) {
+                        $kNum = $formatCanonicalNum((float) str_replace(',', '.', $trimmedName));
+                    }
+
+                    $pEntry = ['id' => (int) $mdItem->id, 'name' => $canonical];
+                    if (!isset($parentLookup[$tId]['exact'][$kExact])) {
+                        $parentLookup[$tId]['exact'][$kExact] = $pEntry;
+                    }
+                    if (!isset($parentLookup[$tId]['fold'][$kFold])) {
+                        $parentLookup[$tId]['fold'][$kFold] = $pEntry;
+                    }
+                    if ($kNum !== null && !isset($parentLookup[$tId]['num'][$kNum])) {
+                        $parentLookup[$tId]['num'][$kNum] = $pEntry;
+                    }
+
+                    if ($pId > 0) {
+                        if (!isset($childLookup[$tId][$pId]['exact'][$kExact])) {
+                            $childLookup[$tId][$pId]['exact'][$kExact] = $canonical;
+                        }
+                        if (!isset($childLookup[$tId][$pId]['fold'][$kFold])) {
+                            $childLookup[$tId][$pId]['fold'][$kFold] = $canonical;
+                        }
+                        if ($kNum !== null && !isset($childLookup[$tId][$pId]['num'][$kNum])) {
+                            $childLookup[$tId][$pId]['num'][$kNum] = $canonical;
+                        }
                     }
                 }
             }
 
+            $independentMasterFields = [];
+            $cascadingChildSpecs = [];
+            foreach ($fields as $cf) {
+                if ($cf->type === 'master_data' && !empty($cf->master_data_type_id)) {
+                    if (!empty($cf->masterDataType?->parent_id)) {
+                        $parentF = $fields->first(
+                            fn($pf) => $pf->type === 'master_data' && (int) $pf->master_data_type_id === (int) $cf->masterDataType->parent_id
+                        );
+                        if ($parentF) {
+                            $cascadingChildSpecs[] = [
+                                'field' => $cf,
+                                'parentField' => $parentF,
+                                'parentTypeId' => (int) $cf->masterDataType->parent_id,
+                                'childTypeId' => (int) $cf->master_data_type_id,
+                            ];
+                        }
+                    } else {
+                        $independentMasterFields[] = $cf;
+                    }
+                }
+            }
+
+            // Birleştirilmiş hücreler (Excel'de dikey/yatay birleştirilmiş hücrelerin alt satırlarda boş okunmaması için)
+            $mergedTopLeftMap = [];
+            foreach ($sheet->getMergeCells() as $mergeRange) {
+                try {
+                    [$rangeStart, $rangeEnd] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::splitRange($mergeRange)[0];
+                    $startCoord = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($rangeStart);
+                    $endCoord = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($rangeEnd);
+                    $c1 = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($startCoord[0]);
+                    $r1 = (int) $startCoord[1];
+                    $c2 = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($endCoord[0]);
+                    $r2 = (int) $endCoord[1];
+                    if ((($c2 - $c1 + 1) * ($r2 - $r1 + 1)) <= 5000) {
+                        for ($mr = $r1; $mr <= $r2; $mr++) {
+                            for ($mc = $c1; $mc <= $c2; $mc++) {
+                                if ($mr !== $r1 || $mc !== $c1) {
+                                    $mergedTopLeftMap["{$mc}:{$mr}"] = [$c1, $r1];
+                                }
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                }
+            }
+
             // İlk sütun Sıra No mu yoksa doğrudan ilk form alanı mı kontrol et (Geriye dönük uyumluluk)
-            $firstFieldLabel = $fields->first() ? mb_strtolower(trim((string) $fields->first()->label), 'UTF-8') : '';
-            $firstHeaderVal = mb_strtolower(trim((string) $sheet->getCell('A' . $headerRow)->getValue()), 'UTF-8');
+            $firstFieldLabel = $fields->first() ? $trLower($cleanCellString((string) $fields->first()->label)) : '';
+            $firstHeaderVal = $trLower($cleanCellString((string) $sheet->getCell('A' . $headerRow)->getValue()));
             $hasRowNumberCol = ($firstHeaderVal !== $firstFieldLabel)
                 && in_array($firstHeaderVal, ['sıra no', 'sira no', 'row no', '#'], true);
             $startColIndex = $hasRowNumberCol ? 2 : 1;
@@ -1879,21 +2559,113 @@ class FormEntryC extends Controller
             $cascadingMismatches = [];
             $autoReplacedSalesCount = 0;
 
-            $matchMasterItemName = function ($collection, string $rawVal): ?\App\Models\MasterDataItemM {
-                $trimmed = trim($rawVal);
-                if ($trimmed === '') {
+            $allowedYearsByField = [];
+            $allowedYearsDisplay = [];
+            foreach ($fields as $yf) {
+                if ($yf->type === 'year') {
+                    $years = $this->formEntryService->resolveAllowedYears($yf);
+                    if (!empty($years)) {
+                        $allowedYearsByField[$yf->id] = array_flip($years);
+                        $allowedYearsDisplay[$yf->id] = implode(', ', $years);
+                    }
+                }
+            }
+            $conditionalDisabledFields = $fields->filter(
+                fn($f) => empty($f->is_disabled) && !empty($f->is_disabled_on_condition) && !empty($f->condition_field_id)
+            )->values();
+            $yearFields = $fields->where('type', 'year')->values();
+            $dateFields = $fields->where('type', 'date')->values();
+            $numberFields = $fields->where('type', 'number')->values();
+            $autoSelfFieldIds = [];
+            if ($singleAllowedUserName !== null) {
+                foreach ($fields as $af) {
+                    if (!empty($af->filter_by_user_group)) {
+                        $autoSelfFieldIds[$af->id] = true;
+                    }
+                }
+            }
+
+            $matchPool = static function (string $rawVal, ?float $rawFloat, array $pool) use ($cleanCellString, $trLower, $trFold, $formatCanonicalNum) {
+                if (empty($pool)) {
                     return null;
                 }
-                $lower = mb_strtolower($trimmed, 'UTF-8');
-                $dotVariant = str_contains($trimmed, ',') ? mb_strtolower(str_replace(',', '.', $trimmed), 'UTF-8') : null;
-                $commaVariant = str_contains($trimmed, '.') ? mb_strtolower(str_replace('.', ',', $trimmed), 'UTF-8') : null;
+                $clean = $cleanCellString($rawVal);
+                if ($clean !== '') {
+                    $kExact = $trLower($clean);
+                    if (isset($pool['exact'][$kExact])) {
+                        return $pool['exact'][$kExact];
+                    }
+                    $kFold = $trFold($clean);
+                    if (isset($pool['fold'][$kFold])) {
+                        return $pool['fold'][$kFold];
+                    }
+                }
 
-                return $collection->first(function ($item) use ($lower, $dotVariant, $commaVariant) {
-                    $itemLower = mb_strtolower(trim((string) $item->name), 'UTF-8');
-                    return $itemLower === $lower
-                        || ($dotVariant !== null && $itemLower === $dotVariant)
-                        || ($commaVariant !== null && $itemLower === $commaVariant);
-                });
+                // Excel hücresi gerçekten sayısal ise (örn. 11.6 formatlı 11.60 veya 3125 formatlı 3.125) kesin kanonik sayısal anahtarla eşleştir
+                if ($rawFloat !== null) {
+                    $nk = $formatCanonicalNum($rawFloat);
+                    if (isset($pool['num'][$nk])) {
+                        return $pool['num'][$nk];
+                    }
+                }
+
+                if ($clean === '') {
+                    return null;
+                }
+
+                $unitStripped = $cleanCellString((string) preg_replace('/\s*(gr|g)\s*$/iu', '', $clean));
+                if ($unitStripped !== '' && $unitStripped !== $clean) {
+                    $uExact = $trLower($unitStripped);
+                    if (isset($pool['exact'][$uExact])) {
+                        return $pool['exact'][$uExact];
+                    }
+                    $uFold = $trFold($unitStripped);
+                    if (isset($pool['fold'][$uFold])) {
+                        return $pool['fold'][$uFold];
+                    }
+                }
+
+                $candidates = [$clean];
+                if ($unitStripped !== '' && $unitStripped !== $clean) {
+                    $candidates[] = $unitStripped;
+                }
+
+                foreach ($candidates as $cand) {
+                    $hasComma = str_contains($cand, ',');
+                    $hasDot = str_contains($cand, '.');
+
+                    if ($hasComma && $hasDot) {
+                        // Hem nokta hem virgül varsa son ayraç ondalık kabul edilir (örn. 3.125,47 => 3125.47)
+                        $numStr = strrpos($cand, ',') > strrpos($cand, '.')
+                            ? str_replace(['.', ','], ['', '.'], $cand)
+                            : str_replace(',', '', $cand);
+                        if (is_numeric($numStr)) {
+                            $nk = $formatCanonicalNum((float) $numStr);
+                            if (isset($pool['num'][$nk])) {
+                                return $pool['num'][$nk];
+                            }
+                        }
+                    } elseif (preg_match('/^-?\d{1,3}(\.\d{3})+$/', $cand)) {
+                        // Binlik noktalı olabilecek metin (örn. "3.125"): yalnızca biri havuzda varsa eşleştir, çakışmada tahmin etme
+                        $kThousand = $formatCanonicalNum((float) str_replace('.', '', $cand));
+                        $kDecimal = $formatCanonicalNum((float) $cand);
+                        $mThousand = $pool['num'][$kThousand] ?? null;
+                        $mDecimal = $pool['num'][$kDecimal] ?? null;
+                        if ($mThousand !== null && $mDecimal === null) {
+                            return $mThousand;
+                        }
+                        if ($mDecimal !== null && $mThousand === null) {
+                            return $mDecimal;
+                        }
+                    } elseif (preg_match('/^-?\d+([.,]\d+)?$/', $cand)) {
+                        $nk = $formatCanonicalNum((float) str_replace(',', '.', $cand));
+                        if (isset($pool['num'][$nk])) {
+                            return $pool['num'][$nk];
+                        }
+                    }
+                }
+
+                return null;
             };
 
             for ($row = $startRow; $row <= $highestRow; $row++) {
@@ -1904,45 +2676,55 @@ class FormEntryC extends Controller
                 }
 
                 $rowData = [];
+                $rawNumericMap = [];
+                $rawNonNumericText = [];
+                $rawDateMap = [];
                 $colIndex = $startColIndex;
-                $isEmptyRow = true;
                 $rowReplacedSales = false;
 
                 foreach ($fields as $field) {
-                    // Pasif / Girişe Kapalı alana Excel'den veri yükleme (es geç)
-                    // 1. Şablondan doğrudan pasif yapılmış alan (is_disabled)
-                    // 2. Parçalama değerine göre veya koşullu alana göre pasif yapılmış alan
-                    $condVal = (!empty($partitionValue) && $partitionField && $field->condition_field_id == $partitionField->id)
-                        ? $partitionValue
-                        : ($rowData[$field->condition_field_id] ?? null);
-
-                    $isFieldPassive = !empty($field->is_disabled)
-                        || (!empty($condVal) && $this->formExportService->isFieldPassiveForValue($field, $condVal));
-
-                    if ($isFieldPassive) {
+                    // Şablondan doğrudan pasif yapılmış alan (is_disabled) ise hücreyi okumadan geç
+                    // Not: Koşullu pasiflik (is_disabled_on_condition) koşul sütunu daha sağda olabildiği için tüm satır okunduktan sonra uygulanır
+                    if (!empty($field->is_disabled)) {
                         $rowData[$field->id] = '';
                         $colIndex++;
                         continue;
                     }
 
-                    $cellValue = $sheet->getCell([$colIndex, $row])->getFormattedValue();
+                    $cell = $sheet->getCell([$colIndex, $row]);
+                    $rawValue = $cell->getValue();
 
-                    // Hesaplama alanı veya formül olabilir diye hesaplanmış değere bakalım
-                    try {
-                        $rawValue = $sheet->getCell([$colIndex, $row])->getCalculatedValue();
-                    } catch (\Throwable $e) {
-                        $rawValue = $sheet->getCell([$colIndex, $row])->getValue();
+                    if (($rawValue === null || $rawValue === '') && isset($mergedTopLeftMap["{$colIndex}:{$row}"])) {
+                        $cell = $sheet->getCell($mergedTopLeftMap["{$colIndex}:{$row}"]);
+                        $rawValue = $cell->getValue();
+                    }
+
+                    // Formül ise hesaplanmış değerini al (her hücrede getCalculatedValue maliyetinden kaçın)
+                    if (is_string($rawValue) && str_starts_with($rawValue, '=')) {
+                        try {
+                            $rawValue = $cell->getCalculatedValue();
+                        } catch (\Throwable $e) {
+                            $rawValue = $cell->getValue();
+                        }
                     }
                     if ($rawValue instanceof \PhpOffice\PhpSpreadsheet\RichText\RichText) {
                         $rawValue = $rawValue->getPlainText();
                     }
 
-                    $val = (string) $rawValue;
+                    $rawFloat = (is_int($rawValue) || is_float($rawValue)) ? (float) $rawValue : null;
+                    if ($rawFloat !== null) {
+                        $rawNumericMap[$field->id] = $rawFloat;
+                    }
+
+                    $val = $cleanCellString((string) $rawValue);
+
+                    if ($field->type === 'date' && $val !== '') {
+                        $rawDateMap[$field->id] = ($rawFloat !== null) ? $rawFloat : $val;
+                    }
 
                     // Sayısal alanlarda veya sayısal değerlerde IEEE 754 float taşmalarını ve hassasiyet bozulmalarını temizle
-                    // Örn: 622641.5094339623 -> 622641.51, 336734.69387755106 -> 336734.69, 219648.00000000003 -> 219648, 16.500000000000004 -> 16.5
-                    if ($field->type === 'number' || is_numeric($rawValue)) {
-                        if (is_numeric($rawValue)) {
+                    if ($field->type === 'number' || is_int($rawValue) || is_float($rawValue)) {
+                        if (is_int($rawValue) || is_float($rawValue)) {
                             $num = (float) $rawValue;
                             if (abs($num - round($num)) < 0.00001) {
                                 $val = (string) round($num);
@@ -1950,18 +2732,27 @@ class FormEntryC extends Controller
                                 $val = (string) round($num, 2);
                             }
                         } elseif (is_string($rawValue)) {
-                            $trimmed = trim($rawValue);
+                            $trimmed = $cleanCellString($rawValue);
                             // Türkçe format (örn. 336.734,69 veya 622.641,51)
                             if (preg_match('/^-?\d{1,3}(\.\d{3})*,\d+$/', $trimmed)) {
                                 $num = (float) str_replace(['.', ','], ['', '.'], $trimmed);
                                 $val = (string) round($num, 2);
+                            } elseif ($field->type === 'number' && preg_match('/^-?\d{1,3}(\.\d{3})+$/', $trimmed)) {
+                                $val = str_replace('.', '', $trimmed);
+                            } elseif (is_numeric($trimmed)) {
+                                $num = (float) $trimmed;
+                                $val = abs($num - round($num)) < 0.00001 ? (string) round($num) : (string) round($num, 2);
+                            } elseif ($field->type === 'number' && $trimmed !== '' && $trimmed !== '-') {
+                                if ($this->formEntryService->normalizeNumericString($trimmed) === null) {
+                                    $rawNonNumericText[$field->id] = $trimmed;
+                                }
                             }
                         }
                     }
 
-                    // Master data veya select alanında Excel formatlı metni varsa (örn. '1,30') koru
-                    if (in_array($field->type, ['master_data', 'select']) && !empty($cellValue) && is_string($cellValue)) {
-                        $trimmedCell = trim($cellValue);
+                    // Master data veya select alanında yalnızca sayısal değer varsa formatlı metni ('1,30' gibi) al
+                    if (in_array($field->type, ['master_data', 'select'], true) && $rawValue !== null && $rawValue !== '' && is_numeric($rawValue)) {
+                        $trimmedCell = $cleanCellString((string) $cell->getFormattedValue());
                         if ($trimmedCell !== '' && $trimmedCell !== '-') {
                             $val = $trimmedCell;
                         }
@@ -1969,36 +2760,130 @@ class FormEntryC extends Controller
 
                     $isAutoSelfUserField = (!empty($field->filter_by_user_group) && $singleAllowedUserName !== null);
                     if ($isAutoSelfUserField) {
-                        $origVal = trim($val);
-                        if ($origVal !== '' && mb_strtolower($origVal, 'UTF-8') !== mb_strtolower($singleAllowedUserName, 'UTF-8')) {
+                        $origVal = $cleanCellString($val);
+                        if ($origVal !== '' && $trLower($origVal) !== $trLower($singleAllowedUserName)) {
                             $rowReplacedSales = true;
                         }
                         $val = $singleAllowedUserName;
                     }
 
-                    $isLockedPartitionField = ($partitionField && !empty($partitionValue) && $field->id == $partitionField->id);
-                    if (trim($val) !== '' && !$isLockedPartitionField && !$isAutoSelfUserField) {
-                        $isEmptyRow = false;
-                    }
-
-                    $rowData[$field->id] = trim($val);
+                    $rowData[$field->id] = $cleanCellString($val);
                     $colIndex++;
+                }
+
+                // 1. Bağımsız master_data alanlarını kanonik DB adına normalize et (örn. TÜRKİYE -> Türkiye, levha -> LEVHA)
+                foreach ($independentMasterFields as $mf) {
+                    $rawMd = $cleanCellString((string) ($rowData[$mf->id] ?? ''));
+                    if ($rawMd === '') {
+                        continue;
+                    }
+                    $matchedMd = $matchPool($rawMd, $rawNumericMap[$mf->id] ?? null, $parentLookup[(int) $mf->master_data_type_id] ?? []);
+                    if ($matchedMd !== null) {
+                        $rowData[$mf->id] = $matchedMd['name'];
+                    }
+                }
+
+                // 2. Koşullu pasiflik pass'ı: satırın tüm sütunları okunduktan ve bağımsız alanlar normalize edildikten sonra uygulanır
+                foreach ($conditionalDisabledFields as $cdf) {
+                    $condVal = (!empty($partitionValue) && $partitionField && (int) $cdf->condition_field_id === (int) $partitionField->id)
+                        ? $partitionValue
+                        : ($rowData[$cdf->condition_field_id] ?? null);
+
+                    if (!empty($condVal) && $this->formExportService->isFieldPassiveForValue($cdf, $condVal)) {
+                        $rowData[$cdf->id] = '';
+                        unset($rawNonNumericText[$cdf->id], $rawDateMap[$cdf->id]);
+                    }
+                }
+
+                // 3. Pasif temizliği sonrası satırın gerçekten dolu olup olmadığını kontrol et
+                $isEmptyRow = true;
+                foreach ($fields as $ef) {
+                    $isLockedPartitionField = ($partitionField && !empty($partitionValue) && $ef->id == $partitionField->id);
+                    $isAutoSelfUserField = isset($autoSelfFieldIds[$ef->id]);
+                    if (!$isLockedPartitionField && !$isAutoSelfUserField && $cleanCellString((string) ($rowData[$ef->id] ?? '')) !== '') {
+                        $isEmptyRow = false;
+                        break;
+                    }
                 }
 
                 // Eğer satır tamamen boşsa ekleme
                 if (!$isEmptyRow) {
-                    // Bağlı (cascading) master_data alanlarını üst değerle (örn. ÜLKE -> ŞEHİR) eşleştir; eşleşmiyorsa boş bırak
+                    // Yıl (year) alanlarında izin verilmeyen değerleri temizle ve uyar
+                    foreach ($yearFields as $yf) {
+                        $rawYear = $cleanCellString((string) ($rowData[$yf->id] ?? ''));
+                        if ($rawYear === '' || empty($allowedYearsByField[$yf->id])) {
+                            continue;
+                        }
+                        $candYear = preg_match('/^(\d{4})(?:\.0+)?(?:\s*\(.*\))?$/u', $rawYear, $m) ? $m[1] : $rawYear;
+                        if (isset($allowedYearsByField[$yf->id][$candYear])) {
+                            $rowData[$yf->id] = $candYear;
+                        } else {
+                            $rowData[$yf->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $yf->id,
+                                'fieldLabel' => $yf->label ?: 'Yıl',
+                                'pastedVal' => $rawYear,
+                                'type' => 'year',
+                                'reason' => 'İzin verilen yıllar: ' . $allowedYearsDisplay[$yf->id],
+                            ];
+                        }
+                    }
+
+                    // Tarih (date) alanlarında Excel seri numarası / GG.AA.YYYY dönüşümü ve geçerlilik kontrolü
+                    foreach ($dateFields as $df) {
+                        if (!array_key_exists($df->id, $rawDateMap)) {
+                            continue;
+                        }
+                        $normDate = $this->formEntryService->normalizeDateValue($rawDateMap[$df->id]);
+                        if ($normDate !== null) {
+                            $rowData[$df->id] = $normDate;
+                        } else {
+                            $badDateStr = $cleanCellString((string) ($rowData[$df->id] ?? $rawDateMap[$df->id]));
+                            $rowData[$df->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $df->id,
+                                'fieldLabel' => $df->label ?: 'Tarih',
+                                'pastedVal' => $badDateStr,
+                                'type' => 'date',
+                                'reason' => 'Geçersiz tarih formatı',
+                            ];
+                        }
+                    }
+
+                    // Sayısal (number) alanlarda '-' temizliği ve sayı dışı metin uyarısı
+                    foreach ($numberFields as $nf) {
+                        $curNumVal = $cleanCellString((string) ($rowData[$nf->id] ?? ''));
+                        if ($curNumVal === '-') {
+                            $rowData[$nf->id] = '';
+                            continue;
+                        }
+                        if (isset($rawNonNumericText[$nf->id])) {
+                            $rowData[$nf->id] = '';
+                            $cascadingMismatches[] = [
+                                'rowNum' => count($rowsData) + 1,
+                                'fieldId' => $nf->id,
+                                'fieldLabel' => $nf->label ?: 'Sayı',
+                                'pastedVal' => $rawNonNumericText[$nf->id],
+                                'type' => 'number',
+                                'reason' => 'Geçersiz sayısal değer',
+                            ];
+                        }
+                    }
+
+                    // Bağlı (cascading) master_data alanlarını üst değerle O(1) hash üzerinden eşleştir
                     foreach ($cascadingChildSpecs as $spec) {
                         $cf = $spec['field'];
                         $pf = $spec['parentField'];
-                        $rawChild = trim((string) ($rowData[$cf->id] ?? ''));
+                        $rawChild = $cleanCellString((string) ($rowData[$cf->id] ?? ''));
                         if ($rawChild === '') {
                             continue;
                         }
 
-                        $rawParent = trim((string) ($rowData[$pf->id] ?? ''));
+                        $rawParent = $cleanCellString((string) ($rowData[$pf->id] ?? ''));
                         if ($rawParent === '' && $partitionField && (int) $pf->id === (int) $partitionField->id && !empty($partitionValue)) {
-                            $rawParent = trim((string) $partitionValue);
+                            $rawParent = $cleanCellString((string) $partitionValue);
                         }
 
                         if ($rawParent === '') {
@@ -2014,7 +2899,8 @@ class FormEntryC extends Controller
                             continue;
                         }
 
-                        $parentItem = $matchMasterItemName($itemsByType->get($spec['parentTypeId'], collect()), $rawParent);
+                        $parentItem = $matchPool($rawParent, $rawNumericMap[$pf->id] ?? null, $parentLookup[$spec['parentTypeId']] ?? []);
+
                         if (!$parentItem) {
                             $rowData[$cf->id] = '';
                             $cascadingMismatches[] = [
@@ -2028,10 +2914,10 @@ class FormEntryC extends Controller
                             continue;
                         }
 
-                        $childPool = $itemsByType->get($spec['childTypeId'], collect())->where('parent_id', $parentItem->id);
-                        $matchedChild = $matchMasterItemName($childPool, $rawChild);
-                        if ($matchedChild) {
-                            $rowData[$cf->id] = $matchedChild->name;
+                        $matchedChildName = $matchPool($rawChild, $rawNumericMap[$cf->id] ?? null, $childLookup[$spec['childTypeId']][$parentItem['id']] ?? []);
+
+                        if ($matchedChildName !== null) {
+                            $rowData[$cf->id] = $matchedChildName;
                         } else {
                             $rowData[$cf->id] = '';
                             $cascadingMismatches[] = [
@@ -2040,7 +2926,7 @@ class FormEntryC extends Controller
                                 'fieldLabel' => $cf->label ?: 'Master Data',
                                 'pastedVal' => $rawChild,
                                 'type' => 'master_data',
-                                'reason' => "[{$parentItem->name}] ile eşleşmiyor",
+                                'reason' => "[{$parentItem['name']}] ile eşleşmiyor",
                             ];
                         }
                     }
@@ -2356,5 +3242,254 @@ class FormEntryC extends Controller
         return $remHours > 0
             ? "{$days} gün {$remHours} saatte onaylandı"
             : "{$days} günde onaylandı";
+    }
+
+    /**
+     * Hibrit Ana Veri Formu birleştirmesi için kriterlere uyan kaynak kayıtları JSON olarak önizler.
+     */
+    public function masterMergePreview(Request $request)
+    {
+        $user = $request->user();
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge')) {
+            abort(403, 'Hibrit Ana Veri Formu birleştirme yetkiniz bulunmamaktadır.');
+        }
+
+        $validated = $request->validate([
+            'form_template_id' => 'required|integer|exists:form_templates,id',
+            'statuses' => 'nullable|array',
+            'statuses.*' => 'in:draft,submitted,approved,rejected',
+            'target_year' => 'nullable|integer|min:2000|max:2100',
+            'include_archived' => 'nullable|boolean',
+        ]);
+
+        $statuses = array_values($validated['statuses'] ?? []);
+        if (empty($statuses)) {
+            return response()->json([
+                'success' => true,
+                'entries' => [],
+                'total_rows' => 0,
+            ]);
+        }
+
+        $template = FormTemplateM::findOrFail((int) $validated['form_template_id']);
+        $entries = $this->formMasterMergeService->getEligibleSourceEntries($template, [
+            'statuses' => $statuses,
+            'target_year' => $validated['target_year'] ?? null,
+            'include_archived' => !empty($validated['include_archived']),
+        ]);
+
+        $items = $entries->map(function (FormEntryM $e) {
+            return [
+                'id' => (int) $e->id,
+                'title' => $e->formatted_title,
+                'user_name' => $e->user?->name ?? 'Bilinmiyor',
+                'group_name' => $e->user?->group?->name ?? '-',
+                'status' => (string) $e->status,
+                'status_label' => FormMasterMergeS::STATUS_LABELS[$e->status] ?? $e->status,
+                'partition_value' => $e->partition_value,
+                'target_year' => (int) ($e->target_year ?: ($e->entry_date?->year ?? now()->year)),
+                'is_archived' => (bool) $e->is_archived,
+                'rows_count' => (int) ($e->rows_count ?? 0),
+                'entry_date' => $e->entry_date ? $e->entry_date->format('d.m.Y') : '-',
+            ];
+        })->values();
+
+        return response()->json([
+            'success' => true,
+            'entries' => $items,
+            'total_rows' => $items->sum('rows_count'),
+        ]);
+    }
+
+    /**
+     * Seçilen kaynak kayıtları tek bir bağımsız Hibrit Ana Veri Formu olarak birleştirir.
+     */
+    public function createMasterMerge(Request $request)
+    {
+        $user = $request->user();
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge')) {
+            abort(403, 'Hibrit Ana Veri Formu birleştirme yetkiniz bulunmamaktadır.');
+        }
+
+        $validated = $request->validate([
+            'form_template_id' => 'required|integer|exists:form_templates,id',
+            'title' => 'required|string|min:2|max:255',
+            'statuses' => 'required|array|min:1',
+            'statuses.*' => 'in:draft,submitted,approved,rejected',
+            'target_year' => 'nullable|integer|min:2000|max:2100',
+            'include_archived' => 'nullable|boolean',
+            'include_status_tag' => 'nullable|boolean',
+            'entry_ids' => 'nullable|array',
+            'entry_ids.*' => 'integer|exists:form_entries,id',
+        ], [
+            'title.required' => 'Ana Veri Formu için bir başlık giriniz.',
+            'statuses.required' => 'En az bir kayıt durumu seçilmelidir.',
+            'statuses.min' => 'En az bir kayıt durumu seçilmelidir.',
+        ]);
+
+        $template = FormTemplateM::with('fields')->findOrFail((int) $validated['form_template_id']);
+
+        try {
+            $masterEntry = $this->formMasterMergeService->createMasterMerge($template, $user, [
+                'title' => $validated['title'],
+                'statuses' => $validated['statuses'],
+                'target_year' => $validated['target_year'] ?? null,
+                'include_archived' => !empty($validated['include_archived']),
+                'include_status_tag' => !empty($validated['include_status_tag']),
+                'entry_ids' => $validated['entry_ids'] ?? null,
+            ]);
+
+            $sourceCount = (int) ($masterEntry->master_merge_meta['source_count'] ?? 0);
+            $this->activityLogService->log(
+                'form_entry.master_merge_created',
+                "Hibrit Ana Veri Formu oluşturuldu (#{$masterEntry->id} - {$masterEntry->title}). Dahil edilen kaynak form sayısı: {$sourceCount}.",
+                $masterEntry
+            );
+
+            return redirect()->route('form-entries.edit', $masterEntry)
+                ->with('success', "Ana Veri Formu (#{$masterEntry->id}) {$sourceCount} formdan birleştirilerek oluşturuldu. Düzenleyip kaydedebilir veya farklı kaydedebilirsiniz.");
+        } catch (\Exception $e) {
+            return back()->withInput()->with('error', 'Birleştirme başarısız: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Mevcut Ana Veri Formu üzerindeki düzenlemeleri yeni bir bağımsız Ana Veri Formu olarak Farklı Kaydeder.
+     */
+    public function saveAsMasterMerge(Request $request, FormEntryM $formEntry)
+    {
+        $user = $request->user();
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.master_merge')) {
+            abort(403, 'Ana Veri Formunu farklı kaydetme yetkiniz bulunmamaktadır.');
+        }
+
+        if (!$formEntry->isMasterMerge()) {
+            abort(403, 'Farklı Kaydet özelliği yalnızca Birleştirilmiş Ana Veri Formları için kullanılabilir.');
+        }
+
+        if ($request->has('rows_json') && is_string($request->rows_json)) {
+            $decoded = json_decode($request->rows_json, true);
+            if (is_array($decoded)) {
+                $request->merge(['rows' => $decoded]);
+            }
+        }
+
+        $validated = $request->validate([
+            'new_title' => 'required|string|min:2|max:255',
+            'entry_date' => 'required|date',
+            'rows' => 'required|array',
+        ], [
+            'new_title.required' => 'Yeni kopya için lütfen bir form başlığı giriniz.',
+            'new_title.min' => 'Form başlığı en az 2 karakter olmalıdır.',
+        ]);
+
+        $rowMeta = [];
+        if ($request->has('row_meta_json') && is_string($request->row_meta_json)) {
+            $decodedMeta = json_decode($request->row_meta_json, true);
+            if (is_array($decodedMeta)) {
+                $rowMeta = $decodedMeta;
+            }
+        }
+
+        try {
+            $newEntry = $this->formMasterMergeService->saveMasterMerge(
+                $formEntry,
+                $user,
+                $validated['entry_date'],
+                $validated['rows'],
+                $validated['new_title'],
+                true,
+                $rowMeta
+            );
+
+            $this->activityLogService->log(
+                'form_entry.master_merge_save_as',
+                "#{$formEntry->id} numaralı Ana Veri Formu, '#{$newEntry->id} - {$newEntry->title}' adıyla Farklı Kaydedildi.",
+                $newEntry
+            );
+
+            return redirect()->route('form-entries.edit', $newEntry)
+                ->with('success', "Ana Veri Formu '#{$newEntry->id} - {$newEntry->title}' olarak Farklı Kaydedildi.");
+        } catch (\Exception $e) {
+            return $this->handleSaveException($request, $e, 'save_as_master_merge');
+        }
+    }
+
+    /**
+     * Seçilen form kayıtlarını ilgili yıl arşivine alır ve kilitler.
+     */
+    public function archiveEntries(Request $request)
+    {
+        $user = $request->user();
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.archive')) {
+            abort(403, 'Formları arşivleme yetkiniz bulunmamaktadır.');
+        }
+
+        $validated = $request->validate([
+            'entry_ids' => 'required|array|min:1',
+            'entry_ids.*' => 'required|integer|exists:form_entries,id',
+            'target_year' => 'nullable|integer|min:2000|max:2100',
+        ]);
+
+        $overrideYear = !empty($validated['target_year']) ? (int) $validated['target_year'] : null;
+        $result = $this->formArchiveService->archiveEntries($validated['entry_ids'], $user, $overrideYear);
+
+        foreach ($result['entries'] as $entry) {
+            $this->activityLogService->log(
+                'form_entry.archived',
+                "Form kaydı (#{$entry->id} - {$entry->formatted_title}) {$entry->target_year} yılı arşivine alındı ve kilitlendi.",
+                $entry
+            );
+        }
+
+        return back()->with('success', "{$result['count']} adet form kaydı başarıyla arşivlendi ve kilitlendi.");
+    }
+
+    /**
+     * Arşivlenmiş form kayıtlarını arşivden çıkarıp tekrar aktif hale getirir.
+     */
+    public function unarchiveEntries(Request $request)
+    {
+        $user = $request->user();
+        $isSuperAdmin = ($user->role && $user->role->slug === 'sistem_yoneticisi')
+            || $this->permissionService->hasPermission($user, 'roles.manage')
+            || (int) $user->id === 1;
+
+        if (!$isSuperAdmin && !$this->permissionService->hasPermission($user, 'form_entries.archive')) {
+            abort(403, 'Formları arşivden çıkarma yetkiniz bulunmamaktadır.');
+        }
+
+        $validated = $request->validate([
+            'entry_ids' => 'required|array|min:1',
+            'entry_ids.*' => 'required|integer|exists:form_entries,id',
+        ]);
+
+        $result = $this->formArchiveService->unarchiveEntries($validated['entry_ids'], $user);
+
+        foreach ($result['entries'] as $entry) {
+            $this->activityLogService->log(
+                'form_entry.unarchived',
+                "Form kaydı (#{$entry->id} - {$entry->formatted_title}) arşivden çıkarıldı.",
+                $entry
+            );
+        }
+
+        return back()->with('success', "{$result['count']} adet form kaydı arşivden çıkarıldı.");
     }
 }
