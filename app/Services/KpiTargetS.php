@@ -1199,11 +1199,14 @@ class KpiTargetS
     }
 
     /**
-     * Çok boyutlu Radar (Örümcek) Grafik performans dağılım verilerini üretir
+     * Çok boyutlu Radar (Örümcek) Grafik performans dağılım verilerini üretir.
+     * Tanımlı aktif KPI hedefi varsa hedef/gerçekleşme (%) modunda çalışır;
+     * hedef tanımlı değilse girilen form verilerindeki işyeri dağılım payını (%) döner.
      */
     public function getRadarPerformanceData(?int $userId = null, ?int $year = null, ?int $groupId = null): array
     {
         $year = $year ?? intval(date('Y'));
+        $normalize = fn(?string $s): string => mb_strtolower(str_replace(['İ', 'I'], ['i', 'ı'], trim((string) $s)), 'UTF-8');
 
         // Master Data'dan dinamik İŞYERİ kayıtlarını çek
         $isyeriType = MasterDataTypeM::where('slug', 'like', 'isyeri%')
@@ -1220,10 +1223,10 @@ class KpiTargetS
         }
 
         if (empty($dynamicCategories)) {
-            $dynamicCategories = ['PREFORM', 'KAPAK', 'KULP', 'LEVHA', 'STRECH', 'SHRINK', 'RESIN', 'TİCARİ PET RESIN'];
+            $dynamicCategories = ['PREFORM', 'KAPAK', 'KULP', 'LEVHA', 'STRETCH', 'SHRINK', 'RESIN', 'TİCARİ PET RESIN'];
         }
 
-        $isyeriField = FormFieldM::where(function($q) {
+        $isyeriField = FormFieldM::where(function ($q) {
             $q->where('field_key', 'isyeri')->orWhere('label', 'like', '%İŞYERİ%');
         })->first();
         $isyeriFieldId = $isyeriField?->id ?? 20;
@@ -1263,45 +1266,189 @@ class KpiTargetS
         $targets = $targetsQuery->get();
 
         $catStats = [];
+        $catKeyMap = [];
         foreach ($dynamicCategories as $cat) {
-            $catStats[$cat] = ['target' => 0.0, 'actual' => 0.0];
+            $catStats[$cat] = [
+                'target' => 0.0,
+                'actual' => 0.0,
+                'tonaj' => 0.0,
+                'tutar' => 0.0,
+                'rows' => 0,
+            ];
+            $catKeyMap[$normalize($cat)] = $cat;
         }
 
         foreach ($targets as $target) {
             $criteria = $target->criteria_json ?? [];
-            $cat = !empty($criteria[$isyeriFieldId]) ? mb_strtoupper(trim($criteria[$isyeriFieldId]), 'UTF-8') : null;
+            $rawCat = !empty($criteria[$isyeriFieldId]) ? trim((string) $criteria[$isyeriFieldId]) : '';
+            $catKey = $rawCat !== '' ? ($catKeyMap[$normalize($rawCat)] ?? mb_strtoupper($rawCat, 'UTF-8')) : null;
 
-            if ($cat && isset($catStats[$cat])) {
+            if ($catKey && isset($catStats[$catKey])) {
                 $realization = $target->realizations->firstWhere('realization_month', 0);
                 $actual = $realization ? floatval($realization->actual_value) : 0;
                 $targetVal = floatval($target->target_value);
 
-                $catStats[$cat]['target'] += $targetVal;
-                $catStats[$cat]['actual'] += $actual;
+                $catStats[$catKey]['target'] += $targetVal;
+                $catStats[$catKey]['actual'] += $actual;
             }
         }
 
+        $hasKpiTargets = array_sum(array_column($catStats, 'target')) > 0;
+
+        if ($hasKpiTargets) {
+            $labels = [];
+            $targetScores = [];
+            $actualRates = [];
+            $rawTargets = [];
+            $rawActuals = [];
+            $activeCount = 0;
+
+            foreach ($catStats as $cat => $stats) {
+                $labels[] = $cat;
+                $targetScores[] = 100;
+                $rate = $stats['target'] > 0 ? round(($stats['actual'] / $stats['target']) * 100, 1) : 0;
+                if ($stats['target'] > 0) {
+                    $activeCount++;
+                }
+                $actualRates[] = $rate;
+                $rawTargets[] = $stats['target'];
+                $rawActuals[] = $stats['actual'];
+            }
+
+            $zeros = array_fill(0, count($labels), 0);
+
+            return [
+                'mode' => 'kpi',
+                'metric_label' => 'Gerçekleşme Başarısı (%)',
+                'labels' => $labels,
+                'target_scores' => $targetScores,
+                'actual_rates' => $actualRates,
+                'raw_targets' => $rawTargets,
+                'raw_actuals' => $rawActuals,
+                'entry_tonaj' => $zeros,
+                'entry_rows' => $zeros,
+                'entry_tutar' => $zeros,
+                'active_categories_count' => $activeCount,
+                'total_tonaj' => 0,
+                'total_rows' => 0,
+            ];
+        }
+
+        // Fallback Modu: Tanımlı KPI hedefi yoksa girilen form verilerinden İşyeri dağılımını üret
+        $reportEngine = app(ReportEngineS::class);
+        $entriesQuery = FormEntryM::with(['template.fields', 'rows.values'])
+            ->whereYear('entry_date', $year)
+            ->where('is_master_merge', false)
+            ->where('status', '!=', 'rejected')
+            ->where(function ($q) {
+                $q->where('is_consolidated', false)->orWhereDoesntHave('children');
+            });
+
+        if ($userId) {
+            $entriesQuery->where('user_id', $userId);
+        } elseif ($groupId) {
+            $entriesQuery->whereHas('user', fn($q) => $q->where('group_id', $groupId));
+        }
+
+        $entries = $entriesQuery->get();
+        $totalTonaj = 0.0;
+        $totalRows = 0;
+
+        foreach ($entries as $entry) {
+            $fields = $entry->template?->fields ?? collect();
+            if ($fields->isEmpty()) {
+                continue;
+            }
+
+            $workplaceField = $fields->first(function ($f) use ($normalize) {
+                $fk = $normalize($f->field_key ?? '');
+                $fl = $normalize($f->label ?? '');
+                return $fk === 'isyeri' || str_contains($fl, 'işyeri') || str_contains($fl, 'isyeri');
+            });
+
+            if (!$workplaceField && empty($entry->partition_value)) {
+                continue;
+            }
+
+            $tonajField = $fields->first(function ($f) use ($normalize) {
+                return str_contains($normalize($f->field_key ?? ''), 'tonaj') || str_contains($normalize($f->label ?? ''), 'tonaj');
+            });
+            $tutarField = $fields->first(function ($f) use ($normalize) {
+                return str_contains($normalize($f->field_key ?? ''), 'tutar') || str_contains($normalize($f->label ?? ''), 'tutar');
+            });
+
+            foreach ($entry->rows as $row) {
+                $rowVals = [];
+                foreach ($row->values as $val) {
+                    $rowVals[$val->form_field_id] = $val->value;
+                }
+
+                $wpRaw = !empty($entry->partition_value)
+                    ? trim((string) $entry->partition_value)
+                    : ($workplaceField ? trim((string) ($rowVals[$workplaceField->id] ?? '')) : '');
+
+                if ($wpRaw === '') {
+                    continue;
+                }
+
+                $catKey = $catKeyMap[$normalize($wpRaw)] ?? null;
+                if (!$catKey || !isset($catStats[$catKey])) {
+                    continue;
+                }
+
+                $tonajVal = $tonajField ? max(0.0, $reportEngine->parseNumericValue($rowVals[$tonajField->id] ?? 0)) : 0.0;
+                $tutarVal = $tutarField ? max(0.0, $reportEngine->parseNumericValue($rowVals[$tutarField->id] ?? 0)) : 0.0;
+
+                $catStats[$catKey]['tonaj'] += $tonajVal;
+                $catStats[$catKey]['tutar'] += $tutarVal;
+                $catStats[$catKey]['rows']++;
+                $totalTonaj += $tonajVal;
+                $totalRows++;
+            }
+        }
+
+        $useTonaj = $totalTonaj > 0;
         $labels = [];
-        $targetScores = [];
         $actualRates = [];
         $rawTargets = [];
         $rawActuals = [];
+        $entryTonaj = [];
+        $entryRows = [];
+        $entryTutar = [];
+        $activeCount = 0;
 
         foreach ($catStats as $cat => $stats) {
             $labels[] = $cat;
-            $targetScores[] = 100;
-            $rate = $stats['target'] > 0 ? round(($stats['actual'] / $stats['target']) * 100, 1) : 0;
-            $actualRates[] = $rate;
-            $rawTargets[] = $stats['target'];
-            $rawActuals[] = $stats['actual'];
+            $rawTargets[] = 0;
+            $share = $useTonaj
+                ? round(($stats['tonaj'] / $totalTonaj) * 100, 1)
+                : ($totalRows > 0 ? round(($stats['rows'] / $totalRows) * 100, 1) : 0);
+
+            if ($stats['rows'] > 0) {
+                $activeCount++;
+            }
+
+            $actualRates[] = $share;
+            $rawActuals[] = $useTonaj ? round($stats['tonaj'], 2) : $stats['rows'];
+            $entryTonaj[] = round($stats['tonaj'], 2);
+            $entryRows[] = $stats['rows'];
+            $entryTutar[] = round($stats['tutar'], 2);
         }
 
         return [
+            'mode' => 'entries',
+            'metric_label' => $useTonaj ? 'İşyeri Tonaj Payı (%)' : 'İşyeri Satır Payı (%)',
             'labels' => $labels,
-            'target_scores' => $targetScores,
+            'target_scores' => [],
             'actual_rates' => $actualRates,
             'raw_targets' => $rawTargets,
             'raw_actuals' => $rawActuals,
+            'entry_tonaj' => $entryTonaj,
+            'entry_rows' => $entryRows,
+            'entry_tutar' => $entryTutar,
+            'active_categories_count' => $activeCount,
+            'total_tonaj' => round($totalTonaj, 2),
+            'total_rows' => $totalRows,
         ];
     }
 }

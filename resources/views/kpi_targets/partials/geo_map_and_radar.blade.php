@@ -440,19 +440,32 @@
         </div>
 
         {{-- 2. RADAR GRAFİĞİ KARTI (Master Data Dinamik İşyerleri) --}}
+        @php
+            $isRadarEntriesMode = ($radarData['mode'] ?? 'kpi') === 'entries';
+        @endphp
         <div class="flex flex-col justify-between bg-slate-50/70 rounded-2xl p-5 border border-slate-200/80 transition-all duration-300"
             :class="isTheaterMode ? 'col-span-12 mt-4' : 'lg:col-span-5'">
             <div>
-                <div class="flex items-center justify-between mb-2">
+                <div class="flex items-center justify-between mb-2 gap-2 flex-wrap">
                     <span class="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
                         <span class="text-purple-600">🕸️</span> Ürün & İşyeri Dağılımı (Radar)
                     </span>
-                    <span class="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">
-                        Master Data Entegre
-                    </span>
+                    @if($isRadarEntriesMode)
+                        <span class="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                            Veri Girişi Dağılımı
+                        </span>
+                    @else
+                        <span class="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">
+                            KPI Hedef Modu
+                        </span>
+                    @endif
                 </div>
                 <p class="text-[11px] text-slate-500 leading-snug">
-                    Personelin veya şirketin Master Data'da kayıtlı işyerlerindeki (Preform, Kapak, Kulp, Levha, Resin vb.) hedeflere dengeli ulaşma performansı.
+                    @if($isRadarEntriesMode)
+                        Tanımlı KPI hedefi bulunmadığından, girilen form verilerindeki işyeri dağılım payı (%) gösterilmektedir.
+                    @else
+                        Personelin veya şirketin Master Data'da kayıtlı işyerlerindeki (Preform, Kapak, Kulp, Levha, Resin vb.) hedeflere dengeli ulaşma performansı.
+                    @endif
                 </p>
             </div>
 
@@ -463,15 +476,33 @@
 
             {{-- Radar Altı Bilgilendirme --}}
             <div class="mt-2 pt-2 border-t border-slate-200/70 flex items-center justify-around text-center text-xs">
-                <div>
-                    <span class="text-[10px] text-slate-400 block font-medium">Hedef Referansı</span>
-                    <strong class="text-indigo-600 font-extrabold">%100 Referans</strong>
-                </div>
-                <div class="h-6 w-px bg-slate-200"></div>
-                <div>
-                    <span class="text-[10px] text-slate-400 block font-medium">Kapsanan İşyeri</span>
-                    <strong class="text-slate-800 font-extrabold">{{ count($radarData['labels'] ?? []) }} İşyeri / Ürün</strong>
-                </div>
+                @if($isRadarEntriesMode)
+                    <div>
+                        <span class="text-[10px] text-slate-400 block font-medium">Toplam Veri</span>
+                        <strong class="text-emerald-700 font-extrabold">
+                            @if(($radarData['total_tonaj'] ?? 0) > 0)
+                                {{ number_format($radarData['total_tonaj'], 0, ',', '.') }} Ton · {{ $radarData['total_rows'] ?? 0 }} Satır
+                            @else
+                                {{ $radarData['total_rows'] ?? 0 }} Satır
+                            @endif
+                        </strong>
+                    </div>
+                    <div class="h-6 w-px bg-slate-200"></div>
+                    <div>
+                        <span class="text-[10px] text-slate-400 block font-medium">Aktif İşyeri</span>
+                        <strong class="text-slate-800 font-extrabold">{{ $radarData['active_categories_count'] ?? 0 }} / {{ count($radarData['labels'] ?? []) }} İşyeri</strong>
+                    </div>
+                @else
+                    <div>
+                        <span class="text-[10px] text-slate-400 block font-medium">Hedef Referansı</span>
+                        <strong class="text-indigo-600 font-extrabold">%100 Referans</strong>
+                    </div>
+                    <div class="h-6 w-px bg-slate-200"></div>
+                    <div>
+                        <span class="text-[10px] text-slate-400 block font-medium">Kapsanan İşyeri</span>
+                        <strong class="text-slate-800 font-extrabold">{{ count($radarData['labels'] ?? []) }} İşyeri / Ürün</strong>
+                    </div>
+                @endif
             </div>
         </div>
 
@@ -712,35 +743,52 @@ document.addEventListener('DOMContentLoaded', function () {
     const radarCtx = document.getElementById('kpi-radar-chart');
     if (radarCtx) {
         const radarData = @json($radarData ?? []);
+        const isEntriesMode = (radarData.mode || 'kpi') === 'entries';
+        const radarDatasets = isEntriesMode
+            ? [
+                {
+                    label: radarData.metric_label || 'İşyeri Dağılım Payı (%)',
+                    data: radarData.actual_rates || [],
+                    borderColor: '#10b981',
+                    borderWidth: 2.5,
+                    backgroundColor: 'rgba(16, 185, 129, 0.22)',
+                    pointBackgroundColor: '#059669',
+                    pointBorderColor: '#ffffff',
+                    pointBorderWidth: 2,
+                    pointRadius: 5,
+                    pointHoverRadius: 7
+                }
+            ]
+            : [
+                {
+                    label: 'Hedeflenen (%100 Çizgisi)',
+                    data: radarData.target_scores || [],
+                    borderColor: '#94a3b8',
+                    borderWidth: 1.5,
+                    borderDash: [4, 4],
+                    backgroundColor: 'rgba(148, 163, 184, 0.05)',
+                    pointRadius: 2,
+                    pointBackgroundColor: '#94a3b8',
+                },
+                {
+                    label: 'Gerçekleşme Başarısı (%)',
+                    data: radarData.actual_rates || [],
+                    borderColor: '#6366f1',
+                    borderWidth: 2.5,
+                    backgroundColor: 'rgba(99, 102, 241, 0.25)',
+                    pointBackgroundColor: '#4f46e5',
+                    pointBorderColor: '#ffffff',
+                    pointBorderWidth: 2,
+                    pointRadius: 5,
+                    pointHoverRadius: 7
+                }
+            ];
 
         window.kpiRadarInstance = new Chart(radarCtx, {
             type: 'radar',
             data: {
-                labels: radarData.labels || ['PREFORM', 'KAPAK', 'KULP', 'LEVHA', 'STRECH', 'SHRINK', 'RESIN', 'TİCARİ PET RESIN'],
-                datasets: [
-                    {
-                        label: 'Hedeflenen (%100 Çizgisi)',
-                        data: radarData.target_scores || [],
-                        borderColor: '#94a3b8',
-                        borderWidth: 1.5,
-                        borderDash: [4, 4],
-                        backgroundColor: 'rgba(148, 163, 184, 0.05)',
-                        pointRadius: 2,
-                        pointBackgroundColor: '#94a3b8',
-                    },
-                    {
-                        label: 'Gerçekleşme Başarısı (%)',
-                        data: radarData.actual_rates || [],
-                        borderColor: '#6366f1',
-                        borderWidth: 2.5,
-                        backgroundColor: 'rgba(99, 102, 241, 0.25)',
-                        pointBackgroundColor: '#4f46e5',
-                        pointBorderColor: '#ffffff',
-                        pointBorderWidth: 2,
-                        pointRadius: 5,
-                        pointHoverRadius: 7
-                    }
-                ]
+                labels: radarData.labels || ['PREFORM', 'KAPAK', 'KULP', 'LEVHA', 'STRETCH', 'SHRINK', 'RESIN', 'TİCARİ PET RESIN'],
+                datasets: radarDatasets
             },
             options: {
                 responsive: true,
@@ -762,7 +810,7 @@ document.addEventListener('DOMContentLoaded', function () {
                         },
                         ticks: {
                             display: true,
-                            stepSize: 25,
+                            stepSize: isEntriesMode ? 20 : 25,
                             font: {
                                 size: 9
                             },
@@ -770,7 +818,7 @@ document.addEventListener('DOMContentLoaded', function () {
                             backdropColor: 'transparent'
                         },
                         min: 0,
-                        suggestedMax: 125
+                        suggestedMax: isEntriesMode ? 100 : 125
                     }
                 },
                 plugins: {
@@ -794,6 +842,22 @@ document.addEventListener('DOMContentLoaded', function () {
                         cornerRadius: 8,
                         callbacks: {
                             label: function(context) {
+                                const idx = context.dataIndex;
+                                if (isEntriesMode) {
+                                    const tonaj = Number((radarData.entry_tonaj || [])[idx] || 0);
+                                    const rows = Number((radarData.entry_rows || [])[idx] || 0);
+                                    const tutar = Number((radarData.entry_tutar || [])[idx] || 0);
+                                    const parts = [`Pay: %${context.formattedValue}`];
+                                    if (tonaj > 0) parts.push(`${tonaj.toLocaleString('tr-TR', { maximumFractionDigits: 2 })} Ton`);
+                                    parts.push(`${rows.toLocaleString('tr-TR')} Satır`);
+                                    if (tutar > 0) parts.push(`Tutar: ${tutar.toLocaleString('tr-TR', { maximumFractionDigits: 0 })}`);
+                                    return parts.join(' · ');
+                                }
+                                const rawTgt = Number((radarData.raw_targets || [])[idx] || 0);
+                                const rawAct = Number((radarData.raw_actuals || [])[idx] || 0);
+                                if (context.datasetIndex === 1 && rawTgt > 0) {
+                                    return `${context.dataset.label}: %${context.formattedValue} (${rawAct.toLocaleString('tr-TR')} / ${rawTgt.toLocaleString('tr-TR')})`;
+                                }
                                 return context.dataset.label + ': %' + context.formattedValue;
                             }
                         }
