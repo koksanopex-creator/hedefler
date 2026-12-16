@@ -18,10 +18,19 @@ class SetLocaleM
      */
     public function handle(Request $request, Closure $next): Response
     {
-        $locale = Session::get('locale', config('app.locale', 'tr'));
+        $defaultLocale = config('app.locale', 'tr');
+        if (!in_array($defaultLocale, ['tr', 'en'], true)) {
+            $defaultLocale = 'tr';
+        }
 
-        if (!in_array($locale, ['tr', 'en'])) {
-            $locale = config('app.locale', 'tr');
+        $locale = Session::get('locale') ?: $request->cookie('app_locale') ?: $defaultLocale;
+
+        if (!in_array($locale, ['tr', 'en'], true)) {
+            $locale = $defaultLocale;
+        }
+
+        if (!Session::has('locale')) {
+            Session::put('locale', $locale);
         }
 
         App::setLocale($locale);
