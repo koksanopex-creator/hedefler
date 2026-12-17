@@ -2398,6 +2398,11 @@ class FormEntryC extends Controller
             'excel_file' => 'required|file|mimes:xlsx,xls'
         ]);
 
+        @ini_set('memory_limit', '1024M');
+        @set_time_limit(180);
+
+        $spreadsheet = null;
+
         try {
             $partitionValue = $request->input('partition_value');
             $formTemplate->loadMissing('fields.masterDataType');
@@ -2405,8 +2410,10 @@ class FormEntryC extends Controller
             $partitionField = $formTemplate->partition_field_id ? $fields->firstWhere('id', $formTemplate->partition_field_id) : null;
 
             $file = $request->file('excel_file');
-            $spreadsheet = IOFactory::load($file->getPathname());
-            $sheet = $spreadsheet->getActiveSheet();
+            $maxColIndex = max(35, $fields->count() + 4);
+            $loaded = $this->loadSpreadsheetForImport($file->getPathname(), $maxColIndex);
+            $spreadsheet = $loaded['spreadsheet'];
+            $sheet = $loaded['sheet'];
 
             $templateId = $formTemplate->id;
             $templatePath = storage_path("app/templates/template_{$templateId}.xlsx");
@@ -2414,7 +2421,7 @@ class FormEntryC extends Controller
             // Eğer özel tasarım varsa, 6. satırdan başlar; yoksa 2. satırdan
             $headerRow = file_exists($templatePath) ? 5 : 1;
             $startRow = file_exists($templatePath) ? 6 : 2;
-            $highestRow = $sheet->getHighestDataRow();
+            $highestRow = min((int) $sheet->getHighestDataRow(), 50000);
 
             $userScope = $this->getUserScope($request->user());
             $allowedNames = array_values(array_filter(array_map('trim', $userScope['allowed_user_names'] ?? [])));
@@ -2526,7 +2533,7 @@ class FormEntryC extends Controller
 
             // Birleştirilmiş hücreler (Excel'de dikey/yatay birleştirilmiş hücrelerin alt satırlarda boş okunmaması için)
             $mergedTopLeftMap = [];
-            foreach ($sheet->getMergeCells() as $mergeRange) {
+            foreach ($loaded['mergeCells'] as $mergeRange) {
                 try {
                     [$rangeStart, $rangeEnd] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::splitRange($mergeRange)[0];
                     $startCoord = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::coordinateFromString($rangeStart);
@@ -2550,10 +2557,19 @@ class FormEntryC extends Controller
 
             // İlk sütun Sıra No mu yoksa doğrudan ilk form alanı mı kontrol et (Geriye dönük uyumluluk)
             $firstFieldLabel = $fields->first() ? $trLower($cleanCellString((string) $fields->first()->label)) : '';
-            $firstHeaderVal = $trLower($cleanCellString((string) $sheet->getCell('A' . $headerRow)->getValue()));
+            $firstHeaderVal = $sheet->cellExists('A' . $headerRow)
+                ? $trLower($cleanCellString((string) $sheet->getCell('A' . $headerRow)->getValue()))
+                : '';
             $hasRowNumberCol = ($firstHeaderVal !== $firstFieldLabel)
                 && in_array($firstHeaderVal, ['sıra no', 'sira no', 'row no', '#'], true);
             $startColIndex = $hasRowNumberCol ? 2 : 1;
+
+            // Sütun harflerini döngü dışı önbellekle (Coordinate::stringFromColumnIndex çağrısını azalt)
+            $colLetters = [];
+            $neededMaxCol = $startColIndex + $fields->count() + 2;
+            for ($ci = 1; $ci <= $neededMaxCol; $ci++) {
+                $colLetters[$ci] = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($ci);
+            }
 
             $rowsData = [];
             $cascadingMismatches = [];
@@ -2668,9 +2684,11 @@ class FormEntryC extends Controller
                 return null;
             };
 
+            $consecutiveEmptyRows = 0;
+
             for ($row = $startRow; $row <= $highestRow; $row++) {
                 // Eğer A sütununda 'TOPLAM:' veya 'Form Adı:' yazıyorsa okumayı bitir (metadata bölümü)
-                $firstColVal = (string) $sheet->getCell('A' . $row)->getValue();
+                $firstColVal = $sheet->cellExists('A' . $row) ? (string) $sheet->getCell('A' . $row)->getValue() : '';
                 if (str_starts_with($firstColVal, 'TOPLAM:') || str_starts_with($firstColVal, 'Form Adı:')) {
                     break;
                 }
@@ -2691,20 +2709,29 @@ class FormEntryC extends Controller
                         continue;
                     }
 
-                    $cell = $sheet->getCell([$colIndex, $row]);
-                    $rawValue = $cell->getValue();
+                    $colLetter = $colLetters[$colIndex] ?? \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($colIndex);
+                    $coord = $colLetter . $row;
+                    $cell = $sheet->cellExists($coord) ? $sheet->getCell($coord) : null;
+                    $rawValue = $cell ? $cell->getValue() : null;
 
                     if (($rawValue === null || $rawValue === '') && isset($mergedTopLeftMap["{$colIndex}:{$row}"])) {
-                        $cell = $sheet->getCell($mergedTopLeftMap["{$colIndex}:{$row}"]);
-                        $rawValue = $cell->getValue();
+                        [$mc1, $mr1] = $mergedTopLeftMap["{$colIndex}:{$row}"];
+                        $mCoord = ($colLetters[$mc1] ?? \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($mc1)) . $mr1;
+                        $cell = $sheet->cellExists($mCoord) ? $sheet->getCell($mCoord) : null;
+                        $rawValue = $cell ? $cell->getValue() : null;
                     }
 
-                    // Formül ise hesaplanmış değerini al (her hücrede getCalculatedValue maliyetinden kaçın)
-                    if (is_string($rawValue) && str_starts_with($rawValue, '=')) {
-                        try {
-                            $rawValue = $cell->getCalculatedValue();
-                        } catch (\Throwable $e) {
-                            $rawValue = $cell->getValue();
+                    // Formül ise önce Excel'in önbellekli sonucunu kullan; boşsa hesaplamayı dene
+                    if ($cell !== null && is_string($rawValue) && str_starts_with($rawValue, '=')) {
+                        $cachedFormulaVal = $cell->getOldCalculatedValue();
+                        if ($cachedFormulaVal !== null && $cachedFormulaVal !== '') {
+                            $rawValue = $cachedFormulaVal;
+                        } else {
+                            try {
+                                $rawValue = $cell->getCalculatedValue();
+                            } catch (\Throwable $e) {
+                                $rawValue = $cell->getValue();
+                            }
                         }
                     }
                     if ($rawValue instanceof \PhpOffice\PhpSpreadsheet\RichText\RichText) {
@@ -2751,7 +2778,7 @@ class FormEntryC extends Controller
                     }
 
                     // Master data veya select alanında yalnızca sayısal değer varsa formatlı metni ('1,30' gibi) al
-                    if (in_array($field->type, ['master_data', 'select'], true) && $rawValue !== null && $rawValue !== '' && is_numeric($rawValue)) {
+                    if ($cell !== null && in_array($field->type, ['master_data', 'select'], true) && $rawValue !== null && $rawValue !== '' && is_numeric($rawValue)) {
                         $trimmedCell = $cleanCellString((string) $cell->getFormattedValue());
                         if ($trimmedCell !== '' && $trimmedCell !== '-') {
                             $val = $trimmedCell;
@@ -2806,8 +2833,14 @@ class FormEntryC extends Controller
                     }
                 }
 
-                // Eğer satır tamamen boşsa ekleme
-                if (!$isEmptyRow) {
+                // Eğer satır tamamen boşsa ekleme; art arda 500 boş satır varsa stil kalıntısı bölümünü kes
+                if ($isEmptyRow) {
+                    $consecutiveEmptyRows++;
+                    if ($consecutiveEmptyRows >= 500) {
+                        break;
+                    }
+                } else {
+                    $consecutiveEmptyRows = 0;
                     // Yıl (year) alanlarında izin verilmeyen değerleri temizle ve uyar
                     foreach ($yearFields as $yf) {
                         $rawYear = $cleanCellString((string) ($rowData[$yf->id] ?? ''));
@@ -2941,6 +2974,11 @@ class FormEntryC extends Controller
                 }
             }
 
+            if ($spreadsheet) {
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet, $sheet);
+            }
+
             return response()->json([
                 'success' => true,
                 'rows' => $rowsData,
@@ -2950,11 +2988,162 @@ class FormEntryC extends Controller
             ]);
 
         } catch (\Throwable $e) {
+            if ($spreadsheet) {
+                try {
+                    $spreadsheet->disconnectWorksheets();
+                } catch (\Throwable $ignored) {
+                }
+                unset($spreadsheet);
+            }
+            Log::error('Excel import hatası', [
+                'template_id' => $formTemplate->id,
+                'user_id' => $request->user()?->id,
+                'error' => $e->getMessage(),
+            ]);
             return response()->json([
                 'success' => false,
                 'message' => 'Excel okunurken bir hata oluştu: ' . $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Excel import sırasında RAM taşmasını önlemek için yalnızca hedef çalışma sayfasını,
+     * stil/DataValidation/grafik ve boş hücreleri atlayarak yükler; birleşik hücre haritasını çıkarır.
+     */
+    private function loadSpreadsheetForImport(string $filePath, int $maxColIndex): array
+    {
+        $reader = IOFactory::createReaderForFile($filePath);
+
+        if (method_exists($reader, 'setReadDataOnly')) {
+            $reader->setReadDataOnly(true);
+        }
+        if (method_exists($reader, 'setReadEmptyCells')) {
+            $reader->setReadEmptyCells(false);
+        }
+        if (method_exists($reader, 'setIgnoreRowsWithNoCells')) {
+            $reader->setIgnoreRowsWithNoCells(true);
+        }
+        if (method_exists($reader, 'setIncludeCharts')) {
+            $reader->setIncludeCharts(false);
+        }
+
+        $targetSheetName = null;
+        if (method_exists($reader, 'listWorksheetNames')) {
+            $names = $reader->listWorksheetNames($filePath);
+            if (!empty($names)) {
+                foreach ($names as $name) {
+                    if (!str_starts_with((string) $name, '_')) {
+                        $targetSheetName = (string) $name;
+                        break;
+                    }
+                }
+                if ($targetSheetName === null) {
+                    $targetSheetName = (string) $names[0];
+                }
+                if (method_exists($reader, 'setLoadSheetsOnly')) {
+                    $reader->setLoadSheetsOnly([$targetSheetName]);
+                }
+            }
+        }
+
+        if (method_exists($reader, 'setReadFilter')) {
+            $filter = new class($maxColIndex) implements \PhpOffice\PhpSpreadsheet\Reader\IReadFilter {
+                private int $maxCol;
+
+                public function __construct(int $maxCol)
+                {
+                    $this->maxCol = $maxCol;
+                }
+
+                public function readCell(string $columnAddress, int $row, string $worksheetName = ''): bool
+                {
+                    if ($row > 50000) {
+                        return false;
+                    }
+                    return \PhpOffice\PhpSpreadsheet\Cell\Coordinate::columnIndexFromString($columnAddress) <= $this->maxCol;
+                }
+            };
+            $reader->setReadFilter($filter);
+        }
+
+        $spreadsheet = $reader->load($filePath);
+        $sheet = $targetSheetName
+            ? ($spreadsheet->getSheetByName($targetSheetName) ?? $spreadsheet->getActiveSheet())
+            : $spreadsheet->getActiveSheet();
+
+        $mergeCells = $this->extractXlsxMergeCells($filePath, $sheet->getTitle());
+        if (empty($mergeCells)) {
+            $mergeCells = $sheet->getMergeCells();
+        }
+
+        return [
+            'spreadsheet' => $spreadsheet,
+            'sheet' => $sheet,
+            'mergeCells' => $mergeCells,
+        ];
+    }
+
+    /**
+     * setReadDataOnly(true) birleşik hücre meta bilgisini atladığı için XLSX içindeki
+     * <mergeCell ref="..."/> aralıklarını stil yüklemeden doğrudan XML'den okur.
+     */
+    private function extractXlsxMergeCells(string $filePath, string $targetSheetTitle): array
+    {
+        if (!class_exists(\ZipArchive::class)) {
+            return [];
+        }
+
+        $zip = new \ZipArchive();
+        if ($zip->open($filePath) !== true) {
+            return [];
+        }
+
+        $ranges = [];
+        try {
+            $sheetXmlPath = 'xl/worksheets/sheet1.xml';
+            $wbXml = $zip->getFromName('xl/workbook.xml');
+            $relsXml = $zip->getFromName('xl/_rels/workbook.xml.rels');
+
+            if ($wbXml !== false && $relsXml !== false) {
+                $rid = null;
+                if (preg_match_all('/<sheet\b([^>]+)>/i', $wbXml, $sheetTags)) {
+                    foreach ($sheetTags[1] as $attrs) {
+                        $sName = '';
+                        $sRid = '';
+                        if (preg_match('/\bname="([^"]*)"/i', $attrs, $nm)) {
+                            $sName = html_entity_decode($nm[1], ENT_QUOTES | ENT_XML1, 'UTF-8');
+                        }
+                        if (preg_match('/\br:id="([^"]*)"/i', $attrs, $rm)) {
+                            $sRid = $rm[1];
+                        }
+                        if ($sName === $targetSheetTitle && $sRid !== '') {
+                            $rid = $sRid;
+                            break;
+                        }
+                    }
+                }
+                if ($rid !== null && preg_match_all('/<Relationship\b([^>]+)>/i', $relsXml, $relTags)) {
+                    foreach ($relTags[1] as $attrs) {
+                        if (preg_match('/\bId="' . preg_quote($rid, '/') . '"/i', $attrs)
+                            && preg_match('/\bTarget="([^"]+)"/i', $attrs, $tm)) {
+                            $target = ltrim($tm[1], '/');
+                            $sheetXmlPath = str_starts_with($target, 'xl/') ? $target : 'xl/' . $target;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            $wsXml = $zip->getFromName($sheetXmlPath);
+            if ($wsXml !== false && preg_match_all('/<mergeCell\b[^>]*\bref="([^"]+)"/i', $wsXml, $mm)) {
+                $ranges = $mm[1];
+            }
+        } finally {
+            $zip->close();
+        }
+
+        return $ranges;
     }
 
     public function getUserScope(\App\Models\UserM $user): array
