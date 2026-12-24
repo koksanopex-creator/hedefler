@@ -7,6 +7,7 @@ use App\Models\MasterDataTypeM;
 use App\Models\MasterDataItemM;
 use App\Models\MasterDataBatchM;
 use App\Models\UserM;
+use App\Services\FormFieldS;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -290,19 +291,34 @@ class MasterDataC extends Controller
         return back()->with('success', 'Veri başarıyla silindi.')->with('selectedTypeId', $typeId);
     }
 
-    public function updateItem(Request $request, MasterDataItemM $item)
+    public function updateItem(Request $request, MasterDataItemM $item, FormFieldS $formFieldService)
     {
         $request->validate([
             'name' => 'required|string',
             'parent_id' => 'nullable|exists:master_data_items,id'
         ]);
 
-        $item->update([
-            'name' => $request->name,
-            'parent_id' => $request->parent_id
-        ]);
+        $oldName = trim((string) $item->name);
+        $newName = trim((string) $request->name);
+        $syncedFieldCount = 0;
 
-        return back()->with('success', 'Veri başarıyla güncellendi.')->with('selectedTypeId', $item->type_id);
+        DB::transaction(function () use ($item, $request, $oldName, $newName, $formFieldService, &$syncedFieldCount) {
+            $item->update([
+                'name' => $newName,
+                'parent_id' => $request->parent_id
+            ]);
+
+            if ($oldName !== $newName) {
+                $syncedFieldCount = $formFieldService->syncMasterDataItemRename((int) $item->type_id, $oldName, $newName);
+            }
+        });
+
+        $msg = 'Veri başarıyla güncellendi.';
+        if ($syncedFieldCount > 0) {
+            $msg .= " ({$syncedFieldCount} form şablonu alan koşulu otomatik senkronize edildi.)";
+        }
+
+        return back()->with('success', $msg)->with('selectedTypeId', $item->type_id);
     }
 
     public function destroyMultipleItems(Request $request)

@@ -788,7 +788,7 @@
                         field[key] = [];
                     }
                     if (checkAll) {
-                        field[key] = [...new Set([...field[key], ...items])];
+                        field[key] = [...new Set(items)];
                     } else {
                         field[key] = field[key].filter(name => !items.includes(name));
                     }
@@ -815,7 +815,7 @@
                         field[key] = [];
                     }
                     if (checkAll) {
-                        field[key] = [...new Set([...field[key], ...opts])];
+                        field[key] = [...new Set(opts)];
                     } else {
                         field[key] = field[key].filter(opt => !opts.includes(opt));
                     }
@@ -847,6 +847,39 @@
                         years.push(y);
                     }
                     return years;
+                },
+
+                pruneStaleConditionValues() {
+                    this.fields.forEach(field => {
+                        if (field.condition_field_id) {
+                            const type = this.getConditionFieldType(field.condition_field_id);
+                            let validList = null;
+                            if (type === 'master_data') {
+                                validList = this.getConditionFieldMasterDataItems(field.condition_field_id).map(i => i.name);
+                            } else if (type === 'select') {
+                                validList = this.getConditionFieldSelectOptions(field.condition_field_id);
+                            }
+                            if (Array.isArray(validList)) {
+                                const validSet = new Set(validList);
+                                field.condition_value_array = [...new Set((field.condition_value_array || []).map(v => String(v).trim()).filter(v => validSet.has(v)))];
+                                field.disabled_condition_value_array = [...new Set((field.disabled_condition_value_array || []).map(v => String(v).trim()).filter(v => validSet.has(v)))];
+                                this.cleanPassiveFromRequired(field);
+                            }
+                        }
+                        if (field.calc_condition_field_id) {
+                            const cType = this.getConditionFieldType(field.calc_condition_field_id);
+                            let validCalcList = null;
+                            if (cType === 'master_data') {
+                                validCalcList = this.getConditionFieldMasterDataItems(field.calc_condition_field_id).map(i => i.name);
+                            } else if (cType === 'select') {
+                                validCalcList = this.getConditionFieldSelectOptions(field.calc_condition_field_id);
+                            }
+                            if (Array.isArray(validCalcList)) {
+                                const validCalcSet = new Set(validCalcList);
+                                field.calc_condition_value_array = [...new Set((field.calc_condition_value_array || []).map(v => String(v).trim()).filter(v => validCalcSet.has(v)))];
+                            }
+                        }
+                    });
                 },
 
                 init() {
@@ -885,15 +918,15 @@
                                 is_summable: f.is_summable == 1,
                                 condition_field_id: f.condition_field_id || '',
                                 condition_value: f.condition_value || '',
-                                condition_value_array: f.condition_value ? f.condition_value.split(',') : [],
+                                condition_value_array: f.condition_value ? f.condition_value.split(',').map(v => v.trim()).filter(Boolean) : [],
                                 is_disabled_on_condition: f.is_disabled_on_condition == 1,
                                 disabled_condition_value: f.disabled_condition_value || '',
-                                disabled_condition_value_array: f.disabled_condition_value ? f.disabled_condition_value.split(',') : [],
+                                disabled_condition_value_array: f.disabled_condition_value ? f.disabled_condition_value.split(',').map(v => v.trim()).filter(Boolean) : [],
                                 is_calculated: f.is_calculated == 1,
                                 calculation_formula: f.calculation_formula || '',
                                 calc_condition_field_id: f.calc_condition_field_id || '',
                                 calc_condition_value: f.calc_condition_value || '',
-                                calc_condition_value_array: f.calc_condition_value ? f.calc_condition_value.split(',') : [],
+                                calc_condition_value_array: f.calc_condition_value ? f.calc_condition_value.split(',').map(v => v.trim()).filter(Boolean) : [],
                                 options_string: f.options ? (typeof f.options === 'string' ? f.options : JSON.stringify(f.options)) : '',
                                 master_data_type_id: f.master_data_type_id || '',
                                 filter_by_user_group: f.filter_by_user_group == 1,
@@ -905,6 +938,7 @@
                                 year_custom_list: yearCustomList
                             };
                         });
+                        this.pruneStaleConditionValues();
                     }
                 },
                 addField() {
