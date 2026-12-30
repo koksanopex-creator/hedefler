@@ -39,8 +39,8 @@ class NotificationSeeder extends Seeder
                 'body' => 'Merhaba {user_name},<br><br>Göndermiş olduğunuz "{form_name}" başlıklı form reddedilmiştir.<br>Red Nedeni: {rejection_reason}'
             ],
             'form.deleted' => [
-                'subject' => 'Form Verisi Silindi',
-                'body' => 'Merhaba,<br><br>Sisteme girilmiş olan bir "{form_name}" verisi silinmiştir.'
+                'subject' => 'Form Verisi Silindi (#{kayit_id})',
+                'body' => '"{form_adi}" (#{kayit_id}) kaydı {silen_kullanici} tarafından silinmiştir.<br>Form Sahibi: {form_sahibi} | Giriş Tarihi: {giris_tarihi}'
             ],
             'template.deleted' => [
                 'subject' => 'Form Şablonu Silindi',

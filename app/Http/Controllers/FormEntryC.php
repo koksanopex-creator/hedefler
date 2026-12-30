@@ -1531,7 +1531,10 @@ class FormEntryC extends Controller
             // KPI Hedef Gerçekleşmelerini Anlık Güncelle
             app(\App\Services\KpiTargetS::class)->recalculateForEntry($formEntry);
 
-            $vars = $this->getFormNotificationVariables($formEntry);
+            $vars = array_merge($this->getFormNotificationVariables($formEntry), [
+                'approver_name' => $user->name,
+                'onaylayan_kullanici' => $user->name,
+            ]);
             \App\Services\NotificationS::dispatch('form.approved', $vars, $formEntry->user, route('form-entries.show', $formEntry));
         } elseif ($request->status === 'rejected') {
             $this->activityLogService->log(
@@ -1545,6 +1548,8 @@ class FormEntryC extends Controller
 
             $vars = array_merge($this->getFormNotificationVariables($formEntry), [
                 'rejection_reason' => $formEntry->rejection_reason,
+                'approver_name' => $user->name,
+                'onaylayan_kullanici' => $user->name,
             ]);
             \App\Services\NotificationS::dispatch('form.rejected', $vars, $formEntry->user, route('form-entries.show', $formEntry));
         }
@@ -2255,9 +2260,18 @@ class FormEntryC extends Controller
         );
 
         if (!$wasMasterMerge) {
-            \App\Services\NotificationS::dispatch('form.deleted', [
-                'form_name' => $template->name,
+            $actorName = $request->user()?->name ?? 'Sistem';
+            $deleteVars = array_merge($this->getFormNotificationVariables($formEntry), [
+                'entry_id' => (string) $formEntryId,
+                'kayit_id' => (string) $formEntryId,
+                'deleted_by' => $actorName,
+                'silen_kullanici' => $actorName,
+                'entry_owner' => $oName,
+                'form_sahibi' => $oName,
+                'entry_date' => $eDate,
+                'giris_tarihi' => $eDate,
             ]);
+            \App\Services\NotificationS::dispatch('form.deleted', $deleteVars, $formEntry->user);
         }
 
         $formEntry->delete();
@@ -3235,7 +3249,7 @@ class FormEntryC extends Controller
      */
     protected function getFormNotificationVariables(FormEntryM $formEntry): array
     {
-        $formEntry->loadMissing(['template', 'user', 'partitionField']);
+        $formEntry->loadMissing(['template', 'user', 'partitionField', 'approver']);
         $templateName = $formEntry->template?->name ?? 'Dinamik Form';
         $isPartitioned = !empty($formEntry->partition_value);
         $partitionFieldLabel = $formEntry->partitionField?->label ?? 'Kriter';
@@ -3251,9 +3265,15 @@ class FormEntryC extends Controller
             $gonderimMetni = "formu gönderdi";
         }
 
-        return [
-            'user_name' => $formEntry->user?->name ?? 'Kullanıcı',
-            'kullanici_adi' => $formEntry->user?->name ?? 'Kullanıcı',
+        $ownerName = $formEntry->user?->name ?? 'Kullanıcı';
+        $entryDateFormatted = $formEntry->entry_date ? $formEntry->entry_date->format('d.m.Y') : '';
+        $vars = [
+            'entry_id' => (string) $formEntry->id,
+            'kayit_id' => (string) $formEntry->id,
+            'user_name' => $ownerName,
+            'kullanici_adi' => $ownerName,
+            'entry_owner' => $ownerName,
+            'form_sahibi' => $ownerName,
             'form_name' => $formDisplayName,
             'form_adi' => $formDisplayName,
             'sablon_adi' => $templateName,
@@ -3262,8 +3282,16 @@ class FormEntryC extends Controller
             'partition_value' => $partitionValue ?? '',
             'partition_field' => $partitionFieldLabel,
             'is_partitioned' => $isPartitioned ? '1' : '0',
-            'entry_date' => $formEntry->entry_date ? $formEntry->entry_date->format('d.m.Y') : '',
+            'entry_date' => $entryDateFormatted,
+            'giris_tarihi' => $entryDateFormatted,
         ];
+
+        if ($formEntry->approver) {
+            $vars['approver_name'] = $formEntry->approver->name;
+            $vars['onaylayan_kullanici'] = $formEntry->approver->name;
+        }
+
+        return $vars;
     }
 
     /**
