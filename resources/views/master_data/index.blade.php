@@ -335,8 +335,8 @@
                                 </div>
 
                                 <button type="button" @click="exportSelectedTypeExcel()"
-                                    :disabled="isExportingExcel || filteredItems.length === 0"
-                                    :class="{'opacity-60 cursor-not-allowed pointer-events-none': isExportingExcel || filteredItems.length === 0}"
+                                    :disabled="isExportingExcel || filteredItems().length === 0"
+                                    :class="{'opacity-60 cursor-not-allowed pointer-events-none': isExportingExcel || filteredItems().length === 0}"
                                     :title="(searchQuery && searchQuery.trim().length > 0) ? '{{ __('Filtrelenen verileri Excel olarak indir') }}' : '{{ __('Seçili kategorinin tüm verilerini Excel olarak indir') }}'"
                                     class="inline-flex items-center gap-1.5 text-xs text-emerald-700 hover:text-emerald-900 font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 transition whitespace-nowrap border border-emerald-200 shadow-xs cursor-pointer">
                                     <svg x-show="!isExportingExcel" class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1137,7 +1137,7 @@
                 },
 
                 exportSelectedTypeExcel() {
-                    if (!this.selectedTypeId || this.isExportingExcel || this.filteredItems.length === 0) {
+                    if (!this.selectedTypeId || this.isExportingExcel || this.filteredItems().length === 0) {
                         return;
                     }
                     this.isExportingExcel = true;
