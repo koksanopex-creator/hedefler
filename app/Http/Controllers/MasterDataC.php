@@ -10,6 +10,12 @@ use App\Models\UserM;
 use App\Services\FormFieldS;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\Spreadsheet;
+use PhpOffice\PhpSpreadsheet\Style\Alignment;
+use PhpOffice\PhpSpreadsheet\Style\Border;
+use PhpOffice\PhpSpreadsheet\Style\Fill;
+use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 
 class MasterDataC extends Controller
 {
@@ -346,5 +352,106 @@ class MasterDataC extends Controller
         $items = $query->orderedForType($type)->get(['id', 'name', 'sort_order']);
         
         return response()->json($items);
+    }
+
+    /**
+     * Seçili Master Data kategorisinin verilerini Excel (.xlsx) olarak dışa aktarır.
+     */
+    public function exportExcel(Request $request, MasterDataTypeM $type)
+    {
+        $type->load('parent');
+        $hasParent = !empty($type->parent_id);
+        $search = trim((string) $request->query('search', ''));
+
+        $query = MasterDataItemM::where('type_id', $type->id);
+        if ($hasParent) {
+            $query->with('parent:id,name');
+        }
+        $items = $query->orderedForType($type)->get(['id', 'name', 'parent_id', 'sort_order']);
+
+        if ($search !== '') {
+            $needle = mb_strtolower($search, 'UTF-8');
+            $items = $items->filter(function ($item) use ($needle, $hasParent) {
+                $nameMatch = str_contains(mb_strtolower((string) $item->name, 'UTF-8'), $needle);
+                if ($nameMatch) {
+                    return true;
+                }
+                if ($hasParent && $item->parent) {
+                    return str_contains(mb_strtolower((string) $item->parent->name, 'UTF-8'), $needle);
+                }
+                return false;
+            })->values();
+        }
+
+        $spreadsheet = new Spreadsheet();
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheetTitle = mb_substr(preg_replace('/[\\\\\/\?\*\[\]\:]/', '', $type->name) ?: 'MasterData', 0, 31, 'UTF-8');
+        $sheet->setTitle($sheetTitle);
+
+        $headers = $hasParent
+            ? ['Sıra', $type->parent?->name ?? 'Üst Kategori', $type->name]
+            : ['Sıra', $type->name];
+
+        $lastCol = $hasParent ? 'C' : 'B';
+
+        // Başlık satırı
+        foreach ($headers as $idx => $title) {
+            $col = chr(ord('A') + $idx);
+            $sheet->setCellValueExplicit($col . '1', $this->sanitizeExcelCell($title), DataType::TYPE_STRING);
+        }
+
+        $sheet->getStyle("A1:{$lastCol}1")->applyFromArray([
+            'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF'], 'size' => 11],
+            'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => '1E3A8A']],
+            'alignment' => ['horizontal' => Alignment::HORIZONTAL_LEFT, 'vertical' => Alignment::VERTICAL_CENTER],
+            'borders' => ['allBorders' => ['borderStyle' => Border::BORDER_THIN, 'color' => ['rgb' => 'CBD5E1']]],
+        ]);
+        $sheet->getRowDimension(1)->setRowHeight(24);
+        $sheet->freezePane('A2');
+        $sheet->setAutoFilter("A1:{$lastCol}1");
+
+        // Veri satırları
+        $rowNum = 2;
+        foreach ($items as $idx => $item) {
+            $sheet->setCellValue('A' . $rowNum, $idx + 1);
+            if ($hasParent) {
+                $parentName = $item->parent?->name ?? '';
+                $sheet->setCellValueExplicit('B' . $rowNum, $this->sanitizeExcelCell($parentName), DataType::TYPE_STRING);
+                $sheet->setCellValueExplicit('C' . $rowNum, $this->sanitizeExcelCell((string) $item->name), DataType::TYPE_STRING);
+            } else {
+                $sheet->setCellValueExplicit('B' . $rowNum, $this->sanitizeExcelCell((string) $item->name), DataType::TYPE_STRING);
+            }
+            $rowNum++;
+        }
+
+        $sheet->getColumnDimension('A')->setWidth(10);
+        $sheet->getColumnDimension('B')->setWidth($hasParent ? 32 : 55);
+        if ($hasParent) {
+            $sheet->getColumnDimension('C')->setWidth(55);
+        }
+
+        $slugName = Str::slug($type->name, '_') ?: 'master_data';
+        $fileName = $slugName . '_' . now()->format('Ymd_His') . '.xlsx';
+
+        return response()->streamDownload(function () use ($spreadsheet) {
+            $writer = new Xlsx($spreadsheet);
+            $writer->save('php://output');
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+        }, $fileName, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Cache-Control' => 'max-age=0',
+        ]);
+    }
+
+    /**
+     * Excel CSV/Formula Injection koruması (=, +, -, @, tab, CR ile başlayan metinleri etkisizleştirir).
+     */
+    private function sanitizeExcelCell(string $value): string
+    {
+        if ($value !== '' && preg_match('/^[\=\+\-\@\t\r]/', $value)) {
+            return "'" . $value;
+        }
+        return $value;
     }
 }

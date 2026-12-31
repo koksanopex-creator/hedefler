@@ -79,6 +79,7 @@ Route::middleware(['auth'])->group(function () {
         Route::put('master-data/types/{type}', [\App\Http\Controllers\MasterDataC::class, 'updateType'])->name('master_data.types.update');
         Route::patch('master-data/types/{type}/sort-mode', [\App\Http\Controllers\MasterDataC::class, 'updateSortMode'])->name('master_data.types.sort_mode');
         Route::post('master-data/types/{type}/reorder', [\App\Http\Controllers\MasterDataC::class, 'reorderItems'])->name('master_data.types.reorder');
+        Route::get('master-data/types/{type}/export', [\App\Http\Controllers\MasterDataC::class, 'exportExcel'])->name('master_data.types.export');
         Route::delete('master-data/types/{type}', [\App\Http\Controllers\MasterDataC::class, 'destroyType'])->name('master_data.types.destroy');
         Route::post('master-data/items', [\App\Http\Controllers\MasterDataC::class, 'storeItem'])->name('master_data.items.store');
         Route::put('master-data/items/{item}', [\App\Http\Controllers\MasterDataC::class, 'updateItem'])->name('master_data.items.update');

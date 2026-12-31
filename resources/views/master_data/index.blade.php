@@ -334,6 +334,22 @@
                                     </button>
                                 </div>
 
+                                <button type="button" @click="exportSelectedTypeExcel()"
+                                    :disabled="isExportingExcel || filteredItems.length === 0"
+                                    :class="{'opacity-60 cursor-not-allowed pointer-events-none': isExportingExcel || filteredItems.length === 0}"
+                                    :title="(searchQuery && searchQuery.trim().length > 0) ? '{{ __('Filtrelenen verileri Excel olarak indir') }}' : '{{ __('Seçili kategorinin tüm verilerini Excel olarak indir') }}'"
+                                    class="inline-flex items-center gap-1.5 text-xs text-emerald-700 hover:text-emerald-900 font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 transition whitespace-nowrap border border-emerald-200 shadow-xs cursor-pointer">
+                                    <svg x-show="!isExportingExcel" class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path>
+                                    </svg>
+                                    <svg x-show="isExportingExcel" style="display: none;" class="w-3.5 h-3.5 text-emerald-600 animate-spin" fill="none" viewBox="0 0 24 24">
+                                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                                    </svg>
+                                    <span x-text="isExportingExcel ? '{{ __('İndiriliyor...') }}' : '{{ __('Excel İndir') }}'"></span>
+                                </button>
+
                                 <button type="button" @click="isEditingType = !isEditingType"
                                     class="text-xs text-blue-600 hover:text-blue-800 font-semibold px-2 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 transition whitespace-nowrap border border-blue-200 shadow-xs cursor-pointer">
                                     Bağ Ayarları
@@ -779,6 +795,7 @@
 
                 // Custom sorting state
                 isSavingSortMode: false,
+                isExportingExcel: false,
                 sortStatusMsg: '',
                 sortStatusTimer: null,
                 draggingItemId: null,
@@ -842,6 +859,7 @@
                     this.selectedTypeName = name;
                     this.selectedTypeParentId = parentId;
                     this.isEditingType = false;
+                    this.isExportingExcel = false;
                     this.selectedItemIds = [];
                     this.selectAll = false;
                     this.editingItemId = null;
@@ -1116,6 +1134,22 @@
 
                 cancelEditing() {
                     this.editingItemId = null;
+                },
+
+                exportSelectedTypeExcel() {
+                    if (!this.selectedTypeId || this.isExportingExcel || this.filteredItems.length === 0) {
+                        return;
+                    }
+                    this.isExportingExcel = true;
+                    let baseUrl = '{{ url('master-data/types') }}/' + encodeURIComponent(this.selectedTypeId) + '/export';
+                    let q = (this.searchQuery || '').trim();
+                    if (q.length > 0) {
+                        baseUrl += '?search=' + encodeURIComponent(q);
+                    }
+                    window.location.href = baseUrl;
+                    setTimeout(() => {
+                        this.isExportingExcel = false;
+                    }, 2500);
                 },
 
                 checkEmptyState() {
