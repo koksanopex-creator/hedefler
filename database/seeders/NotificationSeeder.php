@@ -40,7 +40,8 @@ class NotificationSeeder extends Seeder
             ],
             'form.deleted' => [
                 'subject' => 'Form Verisi Silindi (#{kayit_id})',
-                'body' => '"{form_adi}" (#{kayit_id}) kaydı {silen_kullanici} tarafından silinmiştir.<br>Form Sahibi: {form_sahibi} | Giriş Tarihi: {giris_tarihi}'
+                'body' => 'Merhaba {alici_adi},<br><br>"{form_adi}" (#{kayit_id}) kaydı {silen_kullanici} tarafından silinmiştir.<br>Form Sahibi: {form_sahibi} | Giriş Tarihi: {giris_tarihi}',
+                'in_app_body' => '"{form_adi}" (#{kayit_id}) kaydı {silen_kullanici} tarafından silinmiştir.<br>Form Sahibi: {form_sahibi} | Giriş Tarihi: {giris_tarihi}',
             ],
             'template.deleted' => [
                 'subject' => 'Form Şablonu Silindi',
@@ -57,7 +58,11 @@ class NotificationSeeder extends Seeder
             if ($event) {
                 NotificationTemplateM::firstOrCreate(
                     ['notification_event_id' => $event->id],
-                    ['subject' => $data['subject'], 'body' => $data['body']]
+                    [
+                        'subject' => $data['subject'],
+                        'body' => $data['body'],
+                        'in_app_body' => $data['in_app_body'] ?? null,
+                    ]
                 );
             }
         }

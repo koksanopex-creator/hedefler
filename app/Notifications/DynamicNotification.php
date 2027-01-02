@@ -50,15 +50,13 @@ class DynamicNotification extends Notification implements ShouldQueue
      */
     public function toMail(object $notifiable): MailMessage
     {
-        $mail = (new MailMessage)
+        return (new MailMessage)
             ->subject($this->subject)
-            ->line(new \Illuminate\Support\HtmlString($this->body));
-            
-        if ($this->actionUrl) {
-            $mail->action('Sisteme Git', $this->actionUrl);
-        }
-
-        return $mail;
+            ->view('emails.dynamic_notification', [
+                'subject' => $this->subject,
+                'body' => $this->body,
+                'actionUrl' => $this->actionUrl,
+            ]);
     }
 
     /**
